@@ -31,3 +31,15 @@ if (!parsed.success) {
 }
 
 export const env: AppEnv = parsed.data;
+
+export function getJwtSecret(): string {
+  const secret = process.env.JWT_SECRET ?? env.JWT_SECRET;
+  if (!secret || secret.length < 16) {
+    throw new Error('JWT_SECRET must be set and at least 16 characters long');
+  }
+  return secret;
+}
+
+export function getJwtExpiresIn(): string {
+  return process.env.JWT_EXPIRES_IN ?? env.JWT_EXPIRES_IN;
+}

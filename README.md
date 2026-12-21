@@ -107,7 +107,7 @@ Key backend variables:
 ## Current Status
 
 - [x] Milestone 1: Project setup, folder structure, Prisma schema, health endpoint
-- [ ] Milestone 2: Authentication, JWT, and roles
+- [x] Milestone 2: Authentication, JWT, and roles
 - [ ] Milestone 3: Cricket scoring engine and persistent ball simulator
 - [ ] Milestone 4: Socket.IO broadcasting, sequence ordering, and reconnect replay
 - [ ] Milestone 5: Predictions and leaderboard
