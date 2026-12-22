@@ -7,6 +7,7 @@ import { PrismaAuthRepository } from './modules/auth/auth.repository';
 import { AuthService } from './modules/auth/auth.service';
 import { PrismaMatchRepository } from './modules/matches/matches.repository';
 import { DEMO_MATCH_ID, MatchService } from './modules/matches/matches.service';
+import { RealtimeHub, WS_PATH } from './modules/realtime/realtime.hub';
 import { SimulatorService } from './modules/simulator/simulator.service';
 
 const authService = new AuthService(new PrismaAuthRepository(prisma));
@@ -17,6 +18,9 @@ const simulatorService = new SimulatorService(matchService, {
 
 const app = createApp({ authService, matchService, simulatorService });
 const server = http.createServer(app);
+const realtimeHub = new RealtimeHub(server, matchService, {
+  corsOrigin: env.CORS_ORIGIN,
+});
 
 async function autoStartDemoSimulator() {
   if (!env.SIMULATOR_AUTO_START) {
@@ -46,13 +50,18 @@ async function autoStartDemoSimulator() {
 }
 
 server.listen(env.PORT, () => {
-  logger.info('Krikbuzz Live backend listening', { port: env.PORT, env: env.NODE_ENV });
+  logger.info('Krikbuzz Live backend listening', {
+    port: env.PORT,
+    env: env.NODE_ENV,
+    wsPath: WS_PATH,
+  });
   void autoStartDemoSimulator();
 });
 
 async function shutdown(signal: string) {
   logger.info('Graceful shutdown initiated', { signal });
   simulatorService.stopAll();
+  await realtimeHub.close();
   server.close(async () => {
     await prisma.$disconnect();
     logger.info('Shutdown complete');
