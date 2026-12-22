@@ -7,15 +7,25 @@ import { errorHandler, notFoundHandler } from './middleware/errorHandler';
 import { PrismaAuthRepository } from './modules/auth/auth.repository';
 import { createAuthRouter } from './modules/auth/auth.routes';
 import { AuthService } from './modules/auth/auth.service';
+import { PrismaMatchRepository } from './modules/matches/matches.repository';
+import { createMatchesRouter } from './modules/matches/matches.routes';
+import { MatchService } from './modules/matches/matches.service';
+import { SimulatorService } from './modules/simulator/simulator.service';
 
 export interface AppDependencies {
   authService?: AuthService;
+  matchService?: MatchService;
+  simulatorService?: SimulatorService;
 }
 
 export function createApp(deps: AppDependencies = {}): Express {
   const app = express();
 
   const authService = deps.authService ?? new AuthService(new PrismaAuthRepository(prisma));
+  const matchService = deps.matchService ?? new MatchService(new PrismaMatchRepository(prisma));
+  const simulatorService =
+    deps.simulatorService ??
+    new SimulatorService(matchService, { defaultIntervalMs: env.SIMULATOR_INTERVAL_MS });
 
   app.use(helmet());
   app.use(
@@ -31,6 +41,7 @@ export function createApp(deps: AppDependencies = {}): Express {
   });
 
   app.use('/api/auth', createAuthRouter(authService));
+  app.use('/api/matches', createMatchesRouter(matchService, simulatorService, authService));
 
   app.use(notFoundHandler);
   app.use(errorHandler);
