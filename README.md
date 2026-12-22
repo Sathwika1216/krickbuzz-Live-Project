@@ -110,7 +110,7 @@ Key backend variables:
 - [x] Milestone 2: Authentication, JWT, and roles
 - [x] Milestone 3: Cricket scoring engine and persistent ball simulator
 - [x] Milestone 4: Socket.IO broadcasting, sequence ordering, and reconnect replay
-- [ ] Milestone 5: Predictions and leaderboard
+- [x] Milestone 5: Predictions and leaderboard
 - [ ] Milestone 6: Fan chat, rate limiting, and AI moderation
 - [ ] Milestone 7: AI commentary and Ask the Match
 - [ ] Milestone 8: Complete frontend and responsive UI
