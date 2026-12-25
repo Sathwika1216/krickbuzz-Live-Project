@@ -4,9 +4,14 @@ import helmet from 'helmet';
 import { env } from './config/env';
 import { prisma } from './db/prisma';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler';
+import { AiClient } from './modules/ai/ai.client';
+import { ModerationService } from './modules/ai/moderation.service';
 import { PrismaAuthRepository } from './modules/auth/auth.repository';
 import { createAuthRouter } from './modules/auth/auth.routes';
 import { AuthService } from './modules/auth/auth.service';
+import { PrismaChatRepository } from './modules/chat/chat.repository';
+import { createChatRouter } from './modules/chat/chat.routes';
+import { ChatService } from './modules/chat/chat.service';
 import { PrismaMatchRepository } from './modules/matches/matches.repository';
 import { createMatchesRouter } from './modules/matches/matches.routes';
 import { MatchService } from './modules/matches/matches.service';
@@ -20,6 +25,7 @@ export interface AppDependencies {
   matchService?: MatchService;
   simulatorService?: SimulatorService;
   predictionsService?: PredictionsService;
+  chatService?: ChatService;
 }
 
 export function createApp(deps: AppDependencies = {}): Express {
@@ -33,6 +39,13 @@ export function createApp(deps: AppDependencies = {}): Express {
   const predictionsService =
     deps.predictionsService ??
     new PredictionsService(new PrismaPredictionsRepository(prisma), matchService);
+  const chatService =
+    deps.chatService ??
+    new ChatService(
+      new PrismaChatRepository(prisma),
+      matchService,
+      new ModerationService(new AiClient())
+    );
 
   app.use(helmet());
   app.use(
@@ -50,6 +63,7 @@ export function createApp(deps: AppDependencies = {}): Express {
   app.use('/api/auth', createAuthRouter(authService));
   app.use('/api/matches', createMatchesRouter(matchService, simulatorService, authService));
   app.use('/api/matches/:id', createPredictionsRouter(predictionsService, authService));
+  app.use('/api/matches/:id', createChatRouter(chatService, authService));
 
   app.use(notFoundHandler);
   app.use(errorHandler);

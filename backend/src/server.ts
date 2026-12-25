@@ -3,8 +3,12 @@ import { createApp } from './app';
 import { env } from './config/env';
 import { logger } from './config/logger';
 import { prisma } from './db/prisma';
+import { AiClient } from './modules/ai/ai.client';
+import { ModerationService } from './modules/ai/moderation.service';
 import { PrismaAuthRepository } from './modules/auth/auth.repository';
 import { AuthService } from './modules/auth/auth.service';
+import { PrismaChatRepository } from './modules/chat/chat.repository';
+import { ChatService } from './modules/chat/chat.service';
 import { PrismaMatchRepository } from './modules/matches/matches.repository';
 import { DEMO_MATCH_ID, MatchService } from './modules/matches/matches.service';
 import { PrismaPredictionsRepository } from './modules/predictions/predictions.repository';
@@ -12,17 +16,30 @@ import { PredictionsService } from './modules/predictions/predictions.service';
 import { RealtimeHub, WS_PATH } from './modules/realtime/realtime.hub';
 import { SimulatorService } from './modules/simulator/simulator.service';
 
+const aiClient = new AiClient();
+const moderationService = new ModerationService(aiClient);
 const authService = new AuthService(new PrismaAuthRepository(prisma));
 const matchService = new MatchService(new PrismaMatchRepository(prisma));
 const predictionsService = new PredictionsService(
   new PrismaPredictionsRepository(prisma),
   matchService
 );
+const chatService = new ChatService(
+  new PrismaChatRepository(prisma),
+  matchService,
+  moderationService
+);
 const simulatorService = new SimulatorService(matchService, {
   defaultIntervalMs: env.SIMULATOR_INTERVAL_MS,
 });
 
-const app = createApp({ authService, matchService, simulatorService, predictionsService });
+const app = createApp({
+  authService,
+  matchService,
+  simulatorService,
+  predictionsService,
+  chatService,
+});
 const server = http.createServer(app);
 const realtimeHub = new RealtimeHub(server, matchService, {
   corsOrigin: env.CORS_ORIGIN,
@@ -32,6 +49,11 @@ const realtimeHub = new RealtimeHub(server, matchService, {
 predictionsService.attachToMatchService();
 predictionsService.onLeaderboardUpdated((matchId, payload) => {
   realtimeHub.emitToMatch(matchId, 'leaderboard', payload);
+});
+
+// Broadcast approved and persisted fan chat messages to the match room.
+chatService.onMessagePublished((matchId, payload) => {
+  realtimeHub.emitToMatch(matchId, 'chat', payload);
 });
 
 async function autoStartDemoSimulator() {
