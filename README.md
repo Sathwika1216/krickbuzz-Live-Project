@@ -100,9 +100,57 @@ Key backend variables:
 
 ## Deployment Targets (Free Tier)
 
-- **Database**: Supabase PostgreSQL (use Transaction pooler URL for `DATABASE_URL` with `?pgbouncer=true` and direct URL for `DIRECT_URL`)
-- **Backend**: Render Web Service (configured in Milestone 10)
-- **Frontend**: Vercel (configured in Milestone 10)
+- **Database**: Supabase PostgreSQL
+- **Backend**: Render Web Service, configured by [`render.yaml`](./render.yaml)
+- **Frontend**: Vercel, using `frontend/` as the project root
+
+### Deployment (Milestone 10)
+
+Cloud accounts and project credentials are not stored in this repository. Create the
+services in your own Supabase, Render, and Vercel accounts; never commit their secrets.
+
+1. **Create the Supabase database.** In Supabase, create a PostgreSQL project and copy its
+   connection strings. For this persistent Node service, use the **Session pooler** URL
+   (port `5432`) for `DATABASE_URL`. Use the direct database URL or Session pooler URL for
+   `DIRECT_URL` so Prisma can run migrations. Do not use the Transaction pooler (port
+   `6543`) for Prisma migrations. URL-encode special characters in the database password.
+2. **Create the Render backend.** Connect this repository in Render and use the Blueprint
+   from `render.yaml`. Supply `DATABASE_URL`, `DIRECT_URL`, and `CORS_ORIGIN` when prompted.
+   `CORS_ORIGIN` must be the exact frontend origin, for example
+   `https://krikbuzz-live.vercel.app`; multiple allowed origins can be comma-separated.
+   The blueprint generates `JWT_SECRET`. The start command applies checked-in Prisma
+   migrations, idempotently seeds the `demo` match, then starts the HTTP and Socket.IO
+   server. Add `GEMINI_API_KEY` or `GROQ_API_KEY` in the Render dashboard if AI provider
+   features should use a live model; AI credentials belong only on the backend.
+3. **Create the Vercel frontend.** Import the same repository and set the project Root
+   Directory to `frontend`. Set these environment variables for Production (and Preview if
+   needed) before deploying:
+   - `NEXT_PUBLIC_API_URL=https://<render-service>.onrender.com`
+   - `NEXT_PUBLIC_WS_URL=https://<render-service>.onrender.com`
+
+   These are public service URLs, not secrets, and are embedded at frontend build time.
+   Redeploy Vercel after changing them. HTTPS is intentional; Socket.IO will use secure
+   WebSockets in the browser.
+4. **Finalize CORS and verify.** Set Render `CORS_ORIGIN` to the Vercel production origin
+   (plus any exact preview/custom-domain origins that should be allowed), then redeploy
+   Render. Check `https://<render-service>.onrender.com/api/health`, load the Vercel site,
+   and verify the `demo` match updates. Render's free service may sleep when idle, so its
+   first request can take time to wake it; websocket clients reconnect automatically.
+5. **Provision an admin separately.** Use the backend's `db:create-admin` script once with
+   `ADMIN_EMAIL`, `ADMIN_PASSWORD`, and optionally `ADMIN_NAME` supplied through a secure
+   one-off environment. Do not put these values in `render.yaml`, Vercel, or source control.
+6. **Run the deployed load test** only after the backend is available and its simulator is
+   producing balls:
+   ```bash
+   cd backend
+   LOAD_TEST_URL=https://<render-service>.onrender.com npm run test:load:deployed
+   ```
+
+The Render service should remain at one instance: simulator singleton state and the
+Socket.IO hub are currently process-local. Horizontal scaling requires the planned shared
+simulator coordination and Socket.IO Redis adapter. The deployment configuration is
+prepared, but no cloud deployment or deployed load test is claimed until it is run against
+your service.
 
 ## Current Status
 
@@ -114,5 +162,5 @@ Key backend variables:
 - [x] Milestone 6: Fan chat, rate limiting, and AI moderation
 - [x] Milestone 7: AI commentary and Ask the Match
 - [x] Milestone 8: Complete frontend and responsive UI
-- [ ] Milestone 9: Integration testing and 50-client load testing
-- [ ] Milestone 10: Vercel, Render, and Supabase deployment
+- [x] Milestone 9: Integration testing and 50-client load testing (local pass; deployed verification pending)
+- [ ] Milestone 10: Vercel, Render, and Supabase deployment configuration (cloud provisioning pending)
