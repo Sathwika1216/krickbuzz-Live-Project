@@ -4,6 +4,9 @@ import { env } from './config/env';
 import { logger } from './config/logger';
 import { prisma } from './db/prisma';
 import { AiClient } from './modules/ai/ai.client';
+import { AskMatchService } from './modules/ai/ask.service';
+import { PrismaCommentaryRepository } from './modules/ai/commentary.repository';
+import { CommentaryService } from './modules/ai/commentary.service';
 import { ModerationService } from './modules/ai/moderation.service';
 import { PrismaAuthRepository } from './modules/auth/auth.repository';
 import { AuthService } from './modules/auth/auth.service';
@@ -29,6 +32,12 @@ const chatService = new ChatService(
   matchService,
   moderationService
 );
+const commentaryService = new CommentaryService(
+  new PrismaCommentaryRepository(prisma),
+  matchService,
+  aiClient
+);
+const askMatchService = new AskMatchService(matchService, aiClient);
 const simulatorService = new SimulatorService(matchService, {
   defaultIntervalMs: env.SIMULATOR_INTERVAL_MS,
 });
@@ -39,6 +48,8 @@ const app = createApp({
   simulatorService,
   predictionsService,
   chatService,
+  askMatchService,
+  commentaryService,
 });
 const server = http.createServer(app);
 const realtimeHub = new RealtimeHub(server, matchService, {
@@ -54,6 +65,12 @@ predictionsService.onLeaderboardUpdated((matchId, payload) => {
 // Broadcast approved and persisted fan chat messages to the match room.
 chatService.onMessagePublished((matchId, payload) => {
   realtimeHub.emitToMatch(matchId, 'chat', payload);
+});
+
+// Generate AI commentary asynchronously after persistence/broadcast (never blocks live feed).
+commentaryService.attachToMatchService();
+commentaryService.onCommentaryPublished((matchId, payload) => {
+  realtimeHub.emitToMatch(matchId, 'commentary', payload);
 });
 
 async function autoStartDemoSimulator() {

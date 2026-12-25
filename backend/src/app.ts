@@ -5,6 +5,10 @@ import { env } from './config/env';
 import { prisma } from './db/prisma';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler';
 import { AiClient } from './modules/ai/ai.client';
+import { createAiRouter } from './modules/ai/ai.routes';
+import { AskMatchService } from './modules/ai/ask.service';
+import { PrismaCommentaryRepository } from './modules/ai/commentary.repository';
+import { CommentaryService } from './modules/ai/commentary.service';
 import { ModerationService } from './modules/ai/moderation.service';
 import { PrismaAuthRepository } from './modules/auth/auth.repository';
 import { createAuthRouter } from './modules/auth/auth.routes';
@@ -26,11 +30,14 @@ export interface AppDependencies {
   simulatorService?: SimulatorService;
   predictionsService?: PredictionsService;
   chatService?: ChatService;
+  askMatchService?: AskMatchService;
+  commentaryService?: CommentaryService;
 }
 
 export function createApp(deps: AppDependencies = {}): Express {
   const app = express();
 
+  const aiClient = new AiClient();
   const authService = deps.authService ?? new AuthService(new PrismaAuthRepository(prisma));
   const matchService = deps.matchService ?? new MatchService(new PrismaMatchRepository(prisma));
   const simulatorService =
@@ -44,8 +51,12 @@ export function createApp(deps: AppDependencies = {}): Express {
     new ChatService(
       new PrismaChatRepository(prisma),
       matchService,
-      new ModerationService(new AiClient())
+      new ModerationService(aiClient)
     );
+  const commentaryService =
+    deps.commentaryService ??
+    new CommentaryService(new PrismaCommentaryRepository(prisma), matchService, aiClient);
+  const askMatchService = deps.askMatchService ?? new AskMatchService(matchService, aiClient);
 
   app.use(helmet());
   app.use(
@@ -64,6 +75,7 @@ export function createApp(deps: AppDependencies = {}): Express {
   app.use('/api/matches', createMatchesRouter(matchService, simulatorService, authService));
   app.use('/api/matches/:id', createPredictionsRouter(predictionsService, authService));
   app.use('/api/matches/:id', createChatRouter(chatService, authService));
+  app.use('/api/matches/:id', createAiRouter(askMatchService, commentaryService, matchService));
 
   app.use(notFoundHandler);
   app.use(errorHandler);

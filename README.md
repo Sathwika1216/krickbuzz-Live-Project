@@ -112,7 +112,7 @@ Key backend variables:
 - [x] Milestone 4: Socket.IO broadcasting, sequence ordering, and reconnect replay
 - [x] Milestone 5: Predictions and leaderboard
 - [x] Milestone 6: Fan chat, rate limiting, and AI moderation
-- [ ] Milestone 7: AI commentary and Ask the Match
+- [x] Milestone 7: AI commentary and Ask the Match
 - [ ] Milestone 8: Complete frontend and responsive UI
 - [ ] Milestone 9: Integration testing and 50-client load testing
 - [ ] Milestone 10: Vercel, Render, and Supabase deployment

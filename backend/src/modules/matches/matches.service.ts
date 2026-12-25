@@ -65,6 +65,10 @@ export class MatchService {
     return this.repository.getBallsSince(matchId, sinceSeq);
   }
 
+  async getCycleBalls(matchId: string, cycleNumber: number): Promise<BallRecord[]> {
+    return this.repository.getCycleBalls(matchId, cycleNumber);
+  }
+
   async getScoreboard(matchId: string) {
     const match = await this.repository.findMatchById(matchId);
     if (!match) {
