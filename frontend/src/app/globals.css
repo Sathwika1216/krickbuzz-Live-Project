@@ -1,0 +1,60 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #060c17;
+  --bg-surface: #0c1627;
+  --bg-surface-elevated: #111f36;
+  --border-subtle: rgba(148, 163, 184, 0.14);
+  --accent-emerald: #10b981;
+  --accent-emerald-bright: #22c55e;
+  --text-primary: #f8fafc;
+  --text-secondary: #94a3b8;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  overflow-x: hidden;
+}
+
+body {
+  background-image:
+    radial-gradient(ellipse 80% 45% at 50% -15%, rgba(16, 185, 129, 0.16), transparent 60%),
+    radial-gradient(ellipse 50% 35% at 95% 5%, rgba(14, 165, 233, 0.08), transparent 55%);
+  min-height: 100vh;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.surface-card {
+  background: linear-gradient(180deg, rgba(17, 31, 54, 0.9) 0%, rgba(12, 22, 39, 0.95) 100%);
+  border: 1px solid var(--border-subtle);
+  border-radius: 1rem;
+}
+
+.focus-ring:focus-visible {
+  outline: 2px solid var(--accent-emerald);
+  outline-offset: 2px;
+}
+
+/* Subtle scrollbar for broadcast feeds */
+.feed-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+.feed-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.feed-scroll::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 9999px;
+}
+.feed-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(16, 185, 129, 0.5);
+}
