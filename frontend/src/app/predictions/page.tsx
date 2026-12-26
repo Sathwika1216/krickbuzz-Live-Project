@@ -28,6 +28,7 @@ export default function PredictionsPage() {
         lastSeq={lastSeq}
         lastUpdatedAt={lastUpdatedAt}
         isLoading={isLoading}
+        simulation
       />
       <PredictionsPanel
         matchId="demo"

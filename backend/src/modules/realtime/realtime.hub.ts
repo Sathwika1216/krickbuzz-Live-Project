@@ -1,374 +1,396 @@
-import http from 'http';
-import { Server as SocketIOServer, Socket } from 'socket.io';
-import { logger } from '../../config/logger';
-import { MatchService } from '../matches/matches.service';
-import { PersistedBallResult } from '../matches/matches.types';
+import type { IncomingMessage, Server as HttpServer } from 'node:http';
+import type { Duplex } from 'node:stream';
+import { WebSocket, WebSocketServer } from 'ws';
 import {
-  BallBroadcastMessage,
+  type BallBroadcastMessage,
+  type RealtimeEventName,
   toBallBroadcastMessageFromBall,
-  toBallBroadcastMessageFromResult,
+  toBallBroadcastMessageFromResult
 } from './realtime.types';
+import type {
+  BallPersistedListener,
+  MatchRecord,
+  PersistedBallResult
+} from '../matches/matches.types';
+import type { MatchService } from '../matches/matches.service';
+import { logger } from '../../config/logger';
 
 export const WS_PATH = '/ws';
-const DEFAULT_GAP_FLUSH_MS = 200;
+const MAX_WS_PAYLOAD_BYTES = 64 * 1024;
 
-interface SocketReplayState {
-  socket: Socket;
-  buffer: BallBroadcastMessage[];
-  highWatermark: number;
+interface RealtimeHubOptions {
+  corsOrigin?: string;
 }
 
-interface LiveSocketState {
-  socket: Socket;
+interface RealtimeClient {
+  phase: 'replaying' | 'live';
+  bufferedBalls: BallBroadcastMessage[];
   lastSentSeq: number;
 }
 
 interface MatchChannel {
-  matchId: string;
-  replaying: Map<string, SocketReplayState>;
-  live: Map<string, LiveSocketState>;
-  lastDispatchedSeq: number | null;
+  lastDispatchedSeq: number;
   pendingBySeq: Map<number, BallBroadcastMessage>;
-  gapTimer: NodeJS.Timeout | null;
+  clients: Map<WebSocket, RealtimeClient>;
+  draining: boolean;
+  retryTimer: ReturnType<typeof setTimeout> | null;
+  retryAttempt: number;
 }
 
-export interface RealtimeHubOptions {
-  corsOrigin?: string | string[];
-  gapFlushMs?: number;
-}
-
-function getQueryString(value: unknown): string | undefined {
-  if (typeof value === 'string') return value;
-  if (Array.isArray(value) && typeof value[0] === 'string') return value[0];
-  return undefined;
-}
-
-export function parseSinceSeq(raw: unknown): number | null {
-  const str = getQueryString(raw);
-  if (str === undefined || str === '') {
-    return 0;
-  }
-  if (!/^\d+$/.test(str)) {
-    return null;
-  }
-  const num = Number(str);
-  if (!Number.isSafeInteger(num) || num < 0) {
-    return null;
-  }
-  return num;
-}
-
-export function matchRoomName(matchId: string): string {
-  return `match:${matchId}`;
+export function parseSinceSeq(value: unknown): number {
+  const scalar = Array.isArray(value) ? value[0] : value;
+  const parsed = Number(scalar ?? 0);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
 }
 
 export class RealtimeHub {
-  public readonly io: SocketIOServer;
+  private readonly websocketServer = new WebSocketServer({
+    noServer: true,
+    maxPayload: MAX_WS_PAYLOAD_BYTES
+  });
   private readonly channels = new Map<string, MatchChannel>();
-  private readonly gapFlushMs: number;
-  private readonly unsubscribeBallPersisted: () => void;
+  private readonly allowedOrigins: Set<string> | null;
+  private readonly persistedBallListener: BallPersistedListener;
+  private readonly unsubscribeBallListener: () => void;
+  private closed = false;
+
+  private readonly upgradeHandler = (request: IncomingMessage, socket: Duplex, head: Buffer): void => {
+    void this.handleUpgrade(request, socket, head);
+  };
 
   constructor(
-    httpServer: http.Server,
+    private readonly httpServer: HttpServer,
     private readonly matchService: MatchService,
     options: RealtimeHubOptions = {}
   ) {
-    this.gapFlushMs = options.gapFlushMs ?? DEFAULT_GAP_FLUSH_MS;
+    this.allowedOrigins = options.corsOrigin
+      ? new Set(options.corsOrigin.split(',').map((origin) => origin.trim()).filter(Boolean))
+      : null;
+    this.persistedBallListener = (result) => this.publishBallResult(result);
+    this.unsubscribeBallListener = this.matchService.onBallPersisted(this.persistedBallListener);
+    this.httpServer.on('upgrade', this.upgradeHandler);
+  }
 
-    const origins = options.corsOrigin
-      ? Array.isArray(options.corsOrigin)
-        ? options.corsOrigin
-        : options.corsOrigin.split(',').map((o) => o.trim())
-      : '*';
+  emitToMatch(matchId: string, event: RealtimeEventName, payload: unknown): void {
+    const channel = this.channels.get(matchId);
+    if (!channel) return;
 
-    this.io = new SocketIOServer(httpServer, {
-      path: WS_PATH,
-      cors: {
-        origin: origins,
-        credentials: true,
-      },
-      // Prefer WebSocket transport with HTTP long-polling fallback.
-      transports: ['websocket', 'polling'],
-      serveClient: false,
-    });
+    const message = this.messageWithType(event, matchId, payload);
+    for (const [client, state] of channel.clients) {
+      if (state.phase === 'live' && client.readyState === WebSocket.OPEN) {
+        this.send(client, message);
+      }
+    }
+  }
 
-    this.setupMiddleware();
-    this.setupConnectionHandler();
+  getViewerCount(matchId: string): number {
+    return this.channels.get(matchId)?.clients.size ?? 0;
+  }
 
-    // Every persisted delivery is broadcast strictly after DB commit.
-    this.unsubscribeBallPersisted = this.matchService.onBallPersisted((result) => {
-      this.publishBallResult(result);
+  getTotalConnections(): number {
+    return this.websocketServer.clients.size;
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    this.unsubscribeBallListener();
+    this.httpServer.off('upgrade', this.upgradeHandler);
+
+    for (const channel of this.channels.values()) {
+      if (channel.retryTimer) clearTimeout(channel.retryTimer);
+      for (const client of channel.clients.keys()) {
+        client.close(1001, 'Server shutting down');
+      }
+    }
+    this.channels.clear();
+
+    await new Promise<void>((resolve) => {
+      this.websocketServer.close(() => resolve());
     });
   }
 
-  private getOrCreateChannel(matchId: string): MatchChannel {
+  private async handleUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer): Promise<void> {
+    if (this.closed) {
+      this.rejectUpgrade(socket, 503, 'Service Unavailable', 'Realtime service is shutting down');
+      return;
+    }
+
+    let requestUrl: URL;
+    try {
+      requestUrl = new URL(request.url ?? '/', 'http://localhost');
+    } catch {
+      this.rejectUpgrade(socket, 400, 'Bad Request', 'Invalid WebSocket URL');
+      return;
+    }
+
+    if (requestUrl.pathname !== WS_PATH) {
+      this.rejectUpgrade(socket, 404, 'Not Found', 'WebSocket endpoint not found');
+      return;
+    }
+
+    const matchId = requestUrl.searchParams.get('matchId')?.trim();
+    const sinceValue = requestUrl.searchParams.get('since');
+    if (
+      !matchId ||
+      sinceValue === null ||
+      !/^\d+$/.test(sinceValue) ||
+      !Number.isSafeInteger(Number(sinceValue))
+    ) {
+      this.rejectUpgrade(socket, 400, 'Bad Request', 'matchId and a non-negative since sequence are required');
+      return;
+    }
+
+    const origin = request.headers.origin;
+    if (origin && this.allowedOrigins && !this.allowedOrigins.has('*') && !this.allowedOrigins.has(origin)) {
+      this.rejectUpgrade(socket, 403, 'Forbidden', 'Origin is not allowed');
+      return;
+    }
+
+    const requestedSinceSeq = parseSinceSeq(sinceValue);
+    let match: MatchRecord | null;
+    try {
+      match = await this.matchService.getMatchById(matchId);
+    } catch (error) {
+      logger.error('WebSocket match lookup failed', { matchId, error });
+      this.rejectUpgrade(socket, 500, 'Internal Server Error', 'Could not load match');
+      return;
+    }
+
+    if (!match) {
+      this.rejectUpgrade(socket, 404, 'Not Found', 'Match not found');
+      return;
+    }
+    if (this.closed || socket.destroyed || !socket.writable) return;
+
+    const sinceSeq = Math.min(requestedSinceSeq, match.lastSeq);
+    const channel = this.getOrCreateChannel(matchId, match.lastSeq);
+    this.websocketServer.handleUpgrade(request, socket, head, (websocket) => {
+      this.openClient(websocket, channel, matchId, sinceSeq);
+    });
+  }
+
+  private openClient(
+    websocket: WebSocket,
+    channel: MatchChannel,
+    matchId: string,
+    sinceSeq: number
+  ): void {
+    const state: RealtimeClient = {
+      phase: 'replaying',
+      bufferedBalls: [],
+      lastSentSeq: sinceSeq
+    };
+    channel.clients.set(websocket, state);
+
+    websocket.on('error', (error) => {
+      logger.warn('WebSocket client error', { matchId, error });
+    });
+    websocket.on('close', () => {
+      channel.clients.delete(websocket);
+      this.removeChannelIfIdle(matchId, channel);
+    });
+
+    void this.replayThenGoLive(websocket, channel, state, matchId, sinceSeq);
+  }
+
+  private async replayThenGoLive(
+    websocket: WebSocket,
+    channel: MatchChannel,
+    state: RealtimeClient,
+    matchId: string,
+    sinceSeq: number
+  ): Promise<void> {
+    try {
+      const history = await this.matchService.getBallsSince(matchId, sinceSeq);
+      for (const ball of history) {
+        if (ball.seq > state.lastSentSeq) {
+          state.bufferedBalls.push(toBallBroadcastMessageFromBall(ball));
+        }
+      }
+
+      let retryAttempt = 0;
+      while (websocket.readyState === WebSocket.OPEN && state.bufferedBalls.length > 0) {
+        const bufferedBySeq = new Map(
+          state.bufferedBalls
+            .filter((message) => message.seq > state.lastSentSeq)
+            .map((message) => [message.seq, message])
+        );
+        state.bufferedBalls = [];
+
+        const nextSeq = state.lastSentSeq + 1;
+        const nextMessage = bufferedBySeq.get(nextSeq);
+        if (nextMessage) {
+          this.sendBall(websocket, state, nextMessage);
+          state.bufferedBalls.push(...bufferedBySeq.values());
+          retryAttempt = 0;
+          continue;
+        }
+
+        if (bufferedBySeq.size === 0) break;
+
+        const recovered = await this.matchService.getBallsSince(matchId, state.lastSentSeq);
+        for (const ball of recovered) {
+          if (!bufferedBySeq.has(ball.seq)) {
+            bufferedBySeq.set(ball.seq, toBallBroadcastMessageFromBall(ball));
+          }
+        }
+        state.bufferedBalls.push(...bufferedBySeq.values());
+
+        if (!bufferedBySeq.has(nextSeq)) {
+          const delayMs = Math.min(50 * (2 ** retryAttempt), 1000);
+          retryAttempt += 1;
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+        }
+      }
+      if (websocket.readyState === WebSocket.OPEN) state.phase = 'live';
+    } catch (error) {
+      logger.error('WebSocket replay failed', { matchId, sinceSeq, error });
+      if (websocket.readyState === WebSocket.OPEN) {
+        websocket.close(1011, 'Unable to replay match history');
+      }
+      channel.clients.delete(websocket);
+      this.removeChannelIfIdle(matchId, channel);
+    }
+  }
+
+  private publishBallResult(result: PersistedBallResult): void {
+    const matchId = result.match.id;
+    const channel = this.channels.get(matchId);
+    if (!channel) return;
+
+    const message = toBallBroadcastMessageFromResult(result);
+    if (message.seq <= channel.lastDispatchedSeq) return;
+    channel.pendingBySeq.set(message.seq, message);
+
+    if (channel.retryTimer) {
+      clearTimeout(channel.retryTimer);
+      channel.retryTimer = null;
+    }
+    void this.drainPendingBalls(matchId, channel);
+  }
+
+  private async drainPendingBalls(matchId: string, channel: MatchChannel): Promise<void> {
+    if (channel.draining || this.closed) return;
+    channel.draining = true;
+
+    try {
+      while (!this.closed && channel.pendingBySeq.size > 0) {
+        const nextSeq = channel.lastDispatchedSeq + 1;
+        const nextMessage = channel.pendingBySeq.get(nextSeq);
+        if (nextMessage) {
+          channel.pendingBySeq.delete(nextSeq);
+          channel.lastDispatchedSeq = nextSeq;
+          this.dispatchBall(channel, nextMessage);
+          channel.retryAttempt = 0;
+          continue;
+        }
+
+        for (const seq of channel.pendingBySeq.keys()) {
+          if (seq <= channel.lastDispatchedSeq) channel.pendingBySeq.delete(seq);
+        }
+        const hasLaterSequence = [...channel.pendingBySeq.keys()].some((seq) => seq > nextSeq);
+        if (!hasLaterSequence) continue;
+
+        const recoveredBalls = await this.matchService.getBallsSince(matchId, channel.lastDispatchedSeq);
+        for (const ball of recoveredBalls) {
+          if (ball.seq > channel.lastDispatchedSeq && !channel.pendingBySeq.has(ball.seq)) {
+            channel.pendingBySeq.set(ball.seq, {
+              ...toBallBroadcastMessageFromBall(ball),
+              matchId
+            });
+          }
+        }
+
+        if (!channel.pendingBySeq.has(nextSeq)) {
+          this.scheduleGapRetry(matchId, channel);
+          return;
+        }
+      }
+    } catch (error) {
+      logger.error('WebSocket missing-ball recovery failed', { matchId, error });
+      this.scheduleGapRetry(matchId, channel);
+    } finally {
+      channel.draining = false;
+      this.removeChannelIfIdle(matchId, channel);
+    }
+  }
+
+  private scheduleGapRetry(matchId: string, channel: MatchChannel): void {
+    if (channel.retryTimer || this.closed) return;
+    const delayMs = Math.min(50 * (2 ** channel.retryAttempt), 1000);
+    channel.retryAttempt += 1;
+    channel.retryTimer = setTimeout(() => {
+      channel.retryTimer = null;
+      void this.drainPendingBalls(matchId, channel);
+    }, delayMs);
+  }
+
+  private dispatchBall(channel: MatchChannel, message: BallBroadcastMessage): void {
+    for (const [client, state] of channel.clients) {
+      if (state.phase === 'replaying') {
+        state.bufferedBalls.push(message);
+      } else if (message.seq > state.lastSentSeq) {
+        this.sendBall(client, state, message);
+      }
+    }
+  }
+
+  private sendBall(websocket: WebSocket, state: RealtimeClient, message: BallBroadcastMessage): void {
+    if (message.seq <= state.lastSentSeq) return;
+    this.send(websocket, message);
+    state.lastSentSeq = message.seq;
+  }
+
+  private send(websocket: WebSocket, message: unknown): void {
+    if (websocket.readyState !== WebSocket.OPEN) return;
+    websocket.send(JSON.stringify(message), (error) => {
+      if (error) logger.warn('WebSocket send failed', { error });
+    });
+  }
+
+  private messageWithType(
+    event: RealtimeEventName,
+    matchId: string,
+    payload: unknown
+  ): Record<string, unknown> {
+    const details = typeof payload === 'object' && payload !== null && !Array.isArray(payload)
+      ? payload as Record<string, unknown>
+      : { data: payload };
+    return { ...details, matchId, type: event };
+  }
+
+  private getOrCreateChannel(matchId: string, initialSeq: number): MatchChannel {
     let channel = this.channels.get(matchId);
     if (!channel) {
       channel = {
-        matchId,
-        replaying: new Map(),
-        live: new Map(),
-        lastDispatchedSeq: null,
+        lastDispatchedSeq: initialSeq,
         pendingBySeq: new Map(),
-        gapTimer: null,
+        clients: new Map(),
+        draining: false,
+        retryTimer: null,
+        retryAttempt: 0
       };
       this.channels.set(matchId, channel);
     }
     return channel;
   }
 
-  private setupMiddleware(): void {
-    this.io.use(async (socket, next) => {
-      try {
-        const matchId = getQueryString(socket.handshake.query.matchId)?.trim();
-        if (!matchId) {
-          next(new Error('matchId query parameter is required'));
-          return;
-        }
-
-        const sinceSeq = parseSinceSeq(socket.handshake.query.since);
-        if (sinceSeq === null) {
-          next(new Error('since query parameter must be a non-negative integer'));
-          return;
-        }
-
-        const match = await this.matchService.getMatchById(matchId);
-        if (!match) {
-          next(new Error(`Match '${matchId}' not found`));
-          return;
-        }
-
-        socket.data.matchId = matchId;
-        socket.data.sinceSeq = sinceSeq;
-        next();
-      } catch (err) {
-        next(err instanceof Error ? err : new Error('Handshake validation failed'));
-      }
-    });
+  private removeChannelIfIdle(matchId: string, channel: MatchChannel): void {
+    if (channel.clients.size > 0 || channel.pendingBySeq.size > 0 || channel.draining) return;
+    if (channel.retryTimer) clearTimeout(channel.retryTimer);
+    this.channels.delete(matchId);
   }
 
-  private setupConnectionHandler(): void {
-    this.io.on('connection', (socket) => {
-      const matchId = socket.data.matchId as string;
-      const sinceSeq = socket.data.sinceSeq as number;
-      const channel = this.getOrCreateChannel(matchId);
-
-      // STEP 1: Register socket as replaying BEFORE querying historical deliveries.
-      // Any live delivery published while the DB query runs is buffered here.
-      const replayState: SocketReplayState = {
-        socket,
-        buffer: [],
-        highWatermark: sinceSeq,
-      };
-      channel.replaying.set(socket.id, replayState);
-
-      socket.once('disconnect', () => {
-        channel.replaying.delete(socket.id);
-        channel.live.delete(socket.id);
-        this.cleanupChannelIfIdle(channel);
-      });
-
-      void this.performReplayThenSubscribe(channel, replayState, sinceSeq);
-    });
-  }
-
-  private async performReplayThenSubscribe(
-    channel: MatchChannel,
-    replayState: SocketReplayState,
-    sinceSeq: number
-  ): Promise<void> {
-    const { socket } = replayState;
-
-    try {
-      // STEP 2: Query persisted missed balls in strictly ascending sequence order.
-      const historicalBalls = await this.matchService.getBallsSince(channel.matchId, sinceSeq);
-
-      // Client may have disconnected during the async DB query.
-      if (!socket.connected || !channel.replaying.has(socket.id)) {
-        return;
-      }
-
-      // STEPS 3–5 run synchronously with NO awaits in a single Node.js event-loop tick.
-      // This guarantees zero gaps, zero duplicates, and strict ascending order.
-
-      // STEP 3: Replay historical balls from DB.
-      for (const ball of historicalBalls) {
-        if (ball.seq > replayState.highWatermark) {
-          replayState.highWatermark = ball.seq;
-          socket.emit('ball', toBallBroadcastMessageFromBall(ball));
-        }
-      }
-
-      // STEP 4: Drain any live deliveries buffered during the DB query, deduplicating by seq.
-      if (replayState.buffer.length > 0) {
-        const orderedBuffer = replayState.buffer.sort((a, b) => a.seq - b.seq);
-        for (const msg of orderedBuffer) {
-          if (msg.seq > replayState.highWatermark) {
-            replayState.highWatermark = msg.seq;
-            socket.emit('ball', msg);
-          }
-        }
-        replayState.buffer.length = 0;
-      }
-
-      // STEP 5: Atomically transition socket from replaying -> live room subscriber.
-      channel.replaying.delete(socket.id);
-      channel.live.set(socket.id, {
-        socket,
-        lastSentSeq: replayState.highWatermark,
-      });
-      socket.data.lastSentSeq = replayState.highWatermark;
-      socket.join(matchRoomName(channel.matchId));
-    } catch (err) {
-      logger.error('Socket replay failed', {
-        matchId: channel.matchId,
-        socketId: socket.id,
-        sinceSeq,
-        error: err instanceof Error ? err.message : String(err),
-      });
-      channel.replaying.delete(socket.id);
-      socket.emit('error', { message: 'Failed to replay match events' });
-      socket.disconnect(true);
-    }
-  }
-
-  private cleanupChannelIfIdle(channel: MatchChannel): void {
-    if (
-      channel.replaying.size === 0 &&
-      channel.live.size === 0 &&
-      channel.pendingBySeq.size === 0 &&
-      channel.gapTimer === null
-    ) {
-      // Keep lastDispatchedSeq only if needed; deleting when idle prevents unbounded memory growth.
-      this.channels.delete(channel.matchId);
-    }
-  }
-
-  /**
-   * Publishes a persisted delivery result to the match's ordered broadcast queue.
-   */
-  public publishBallResult(result: PersistedBallResult): void {
-    const message = toBallBroadcastMessageFromResult(result);
-    this.publishBallMessage(message);
-  }
-
-  /**
-   * Orders concurrent deliveries by seq before fanning out to replaying buffers and live sockets.
-   */
-  public publishBallMessage(message: BallBroadcastMessage): void {
-    const channel = this.getOrCreateChannel(message.matchId);
-
-    if (channel.lastDispatchedSeq === null) {
-      channel.lastDispatchedSeq = message.seq;
-      this.dispatchOrderedMessage(channel, message);
-      return;
-    }
-
-    if (message.seq <= channel.lastDispatchedSeq) {
-      // Duplicate or late delivery already surpassed by higher seq.
-      // Still ignore for live sockets to guarantee monotonic ascending sequence.
-      return;
-    }
-
-    if (message.seq === channel.lastDispatchedSeq + 1) {
-      this.dispatchAndDrain(channel, message);
-      return;
-    }
-
-    // Out-of-order arrival (e.g., seq N+1 reached hub before seq N committed): buffer briefly.
-    channel.pendingBySeq.set(message.seq, message);
-    if (!channel.gapTimer) {
-      channel.gapTimer = setTimeout(() => {
-        channel.gapTimer = null;
-        this.flushPendingGap(channel);
-      }, this.gapFlushMs);
-      channel.gapTimer.unref?.();
-    }
-  }
-
-  private dispatchAndDrain(channel: MatchChannel, message: BallBroadcastMessage): void {
-    let currentSeq = message.seq;
-    channel.lastDispatchedSeq = currentSeq;
-    this.dispatchOrderedMessage(channel, message);
-
-    while (true) {
-      const nextSeq: number = currentSeq + 1;
-      const nextMsg = channel.pendingBySeq.get(nextSeq);
-      if (!nextMsg) break;
-      channel.pendingBySeq.delete(nextSeq);
-      currentSeq = nextSeq;
-      channel.lastDispatchedSeq = currentSeq;
-      this.dispatchOrderedMessage(channel, nextMsg);
-    }
-
-    if (channel.pendingBySeq.size === 0 && channel.gapTimer) {
-      clearTimeout(channel.gapTimer);
-      channel.gapTimer = null;
-    }
-  }
-
-  private flushPendingGap(channel: MatchChannel): void {
-    if (channel.pendingBySeq.size === 0) return;
-
-    const orderedPending = Array.from(channel.pendingBySeq.values()).sort((a, b) => a.seq - b.seq);
-    channel.pendingBySeq.clear();
-
-    for (const msg of orderedPending) {
-      if (channel.lastDispatchedSeq === null || msg.seq > channel.lastDispatchedSeq) {
-        channel.lastDispatchedSeq = msg.seq;
-        this.dispatchOrderedMessage(channel, msg);
-      }
-    }
-  }
-
-  private dispatchOrderedMessage(channel: MatchChannel, message: BallBroadcastMessage): void {
-    // 1. Buffer for sockets still waiting on historical DB replay.
-    for (const replayState of channel.replaying.values()) {
-      replayState.buffer.push(message);
-    }
-
-    // 2. Emit immediately to live sockets with per-socket duplicate/monotonic guard.
-    for (const liveState of channel.live.values()) {
-      if (!liveState.socket.connected) {
-        channel.live.delete(liveState.socket.id);
-        continue;
-      }
-      if (message.seq > liveState.lastSentSeq) {
-        liveState.lastSentSeq = message.seq;
-        liveState.socket.data.lastSentSeq = message.seq;
-        liveState.socket.emit('ball', message);
-      }
-    }
-  }
-
-  /**
-   * Broadcasts non-ball match events (commentary, chat, leaderboard) via Socket.IO room.
-   */
-  public emitToMatch(matchId: string, event: string, payload: unknown): void {
-    this.io.to(matchRoomName(matchId)).emit(event, payload);
-  }
-
-  public getViewerCount(matchId: string): number {
-    const channel = this.channels.get(matchId);
-    if (!channel) return 0;
-    return channel.replaying.size + channel.live.size;
-  }
-
-  public getTotalConnections(): number {
-    return this.io.engine.clientsCount;
-  }
-
-  public async close(): Promise<void> {
-    this.unsubscribeBallPersisted();
-    for (const channel of this.channels.values()) {
-      if (channel.gapTimer) {
-        clearTimeout(channel.gapTimer);
-        channel.gapTimer = null;
-      }
-    }
-    this.channels.clear();
-    await new Promise<void>((resolve) => {
-      this.io.close(() => resolve());
-    });
+  private rejectUpgrade(socket: Duplex, status: number, reason: string, message: string): void {
+    if (socket.destroyed || !socket.writable) return;
+    const body = JSON.stringify({ error: message });
+    socket.end(
+      `HTTP/1.1 ${status} ${reason}\r\n` +
+      'Connection: close\r\n' +
+      'Content-Type: application/json\r\n' +
+      `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n` +
+      body
+    );
   }
 }

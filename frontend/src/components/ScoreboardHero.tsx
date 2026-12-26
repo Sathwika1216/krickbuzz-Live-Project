@@ -16,6 +16,7 @@ interface ScoreboardHeroProps {
   lastSeq: number;
   lastUpdatedAt: string | null;
   isLoading: boolean;
+  simulation?: boolean;
 }
 
 export function ScoreboardHero({
@@ -26,6 +27,7 @@ export function ScoreboardHero({
   lastSeq,
   lastUpdatedAt,
   isLoading,
+  simulation = false,
 }: ScoreboardHeroProps) {
   if (isLoading && !scoreboard) {
     return (
@@ -44,7 +46,7 @@ export function ScoreboardHero({
           Waiting for live match data from the backend server...
         </p>
         <div className="mt-3 flex justify-center">
-          <LiveBadge state={connectionState} />
+          <LiveBadge state={connectionState} simulation={simulation} />
         </div>
       </section>
     );
@@ -76,7 +78,7 @@ export function ScoreboardHero({
       {/* Match Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2.5">
-          <LiveBadge state={connectionState} />
+          <LiveBadge state={connectionState} simulation={simulation} />
           <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
             {scoreboard.name}
           </span>

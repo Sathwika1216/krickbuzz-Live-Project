@@ -19,7 +19,7 @@ export default function AskPage() {
               : 'Grounded AI assistant backed by live match statistics'}
           </p>
         </div>
-        <LiveBadge state={connectionState} />
+        <LiveBadge state={connectionState} simulation />
       </div>
       <AskMatchPanel matchId="demo" />
     </div>

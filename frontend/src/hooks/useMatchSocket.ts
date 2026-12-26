@@ -1,10 +1,8 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { io, Socket } from 'socket.io-client';
 import { api, WS_BASE_URL } from '@/lib/api';
 import {
-  BallBroadcastMessage,
   BallData,
   ChatMessage,
   CommentaryItem,
@@ -18,11 +16,75 @@ export type ConnectionState = 'connecting' | 'connected' | 'reconnecting' | 'off
 const MAX_DISPLAY_BALLS = 60;
 const seqStorageKey = (matchId: string) => `krikbuzz:lastSeq:${matchId}`;
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isBallData(value: unknown): value is BallData {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.id === 'string' &&
+    typeof value.matchId === 'string' &&
+    Number.isSafeInteger(value.seq) &&
+    typeof value.innings === 'number' &&
+    typeof value.overNumber === 'number' &&
+    typeof value.ballNumber === 'number' &&
+    typeof value.batter === 'string' &&
+    typeof value.bowler === 'string' &&
+    typeof value.runs === 'number' &&
+    typeof value.batsmanRuns === 'number' &&
+    typeof value.extras === 'number' &&
+    typeof value.isLegal === 'boolean' &&
+    typeof value.isWicket === 'boolean' &&
+    typeof value.createdAt === 'string'
+  );
+}
+
+function isCommentaryItem(value: Record<string, unknown>): value is Record<string, unknown> & CommentaryItem {
+  return (
+    typeof value.id === 'string' &&
+    typeof value.matchId === 'string' &&
+    typeof value.ballId === 'string' &&
+    typeof value.seq === 'number' &&
+    typeof value.text === 'string' &&
+    (value.source === 'ai' || value.source === 'fallback') &&
+    typeof value.createdAt === 'string'
+  );
+}
+
+function isChatMessage(value: Record<string, unknown>): value is Record<string, unknown> & ChatMessage {
+  return (
+    typeof value.id === 'string' &&
+    typeof value.matchId === 'string' &&
+    typeof value.userId === 'string' &&
+    typeof value.userName === 'string' &&
+    typeof value.text === 'string' &&
+    typeof value.createdAt === 'string'
+  );
+}
+
+function isLeaderboardEntry(value: unknown): value is LeaderboardEntry {
+  return (
+    isRecord(value) &&
+    typeof value.rank === 'number' &&
+    typeof value.userId === 'string' &&
+    typeof value.name === 'string' &&
+    typeof value.totalPoints === 'number' &&
+    typeof value.correctPredictions === 'number' &&
+    typeof value.totalPredictions === 'number'
+  );
+}
+
 function readStoredSeq(matchId: string): number {
   if (typeof window === 'undefined') return 0;
-  const raw = window.localStorage.getItem(seqStorageKey(matchId));
-  if (!raw || !/^\d+$/.test(raw)) return 0;
-  return Number(raw);
+  try {
+    const raw = window.localStorage.getItem(seqStorageKey(matchId));
+    if (!raw || !/^\d+$/.test(raw)) return 0;
+    const seq = Number(raw);
+    return Number.isSafeInteger(seq) ? seq : 0;
+  } catch {
+    return 0;
+  }
 }
 
 function writeStoredSeq(matchId: string, seq: number): void {
@@ -30,13 +92,24 @@ function writeStoredSeq(matchId: string, seq: number): void {
   try {
     window.localStorage.setItem(seqStorageKey(matchId), String(seq));
   } catch {
-    // Ignore storage quota errors
+    // The in-memory contiguous sequence remains authoritative for this session.
   }
+}
+
+function createWebSocketUrl(matchId: string, since: number): string {
+  const url = new URL(WS_BASE_URL);
+  if (url.protocol === 'https:') url.protocol = 'wss:';
+  else if (url.protocol === 'http:') url.protocol = 'ws:';
+  url.pathname = '/ws';
+  url.search = '';
+  url.searchParams.set('matchId', matchId);
+  url.searchParams.set('since', String(since));
+  return url.toString();
 }
 
 export interface UseMatchSocketResult {
   scoreboard: MatchScoreboard | null;
-  balls: BallData[]; // newest first for live feed
+  balls: BallData[];
   commentaryBySeq: Record<number, CommentaryItem>;
   chatMessages: ChatMessage[];
   leaderboard: LeaderboardEntry[];
@@ -63,7 +136,9 @@ export function useMatchSocket(matchId: string): UseMatchSocketResult {
   const [error, setError] = useState<string | null>(null);
 
   const lastSeqRef = useRef<number>(0);
-  const seenSeqsRef = useRef<Set<number>>(new Set());
+  const pendingBallsRef = useRef<Map<number, BallData>>(new Map());
+  const recoveryInFlightRef = useRef(false);
+  const recoveryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const seenChatIdsRef = useRef<Set<string>>(new Set());
   const scoreboardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -90,8 +165,8 @@ export function useMatchSocket(matchId: string): UseMatchSocketResult {
     try {
       const res = await api.getLeaderboard(matchId);
       setLeaderboard(res.leaderboard);
-    } catch {
-      // Keep existing leaderboard on transient error
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load leaderboard');
     }
   }, [matchId]);
 
@@ -103,17 +178,84 @@ export function useMatchSocket(matchId: string): UseMatchSocketResult {
 
   useEffect(() => {
     let active = true;
-    seenSeqsRef.current = new Set();
-    seenChatIdsRef.current = new Set();
-
+    let currentSocket: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let reconnectAttempt = 0;
+    let firstConnection = true;
     const storedSeq = readStoredSeq(matchId);
-    lastSeqRef.current = storedSeq;
-    setLastSeq(storedSeq);
+
+    lastSeqRef.current = 0;
+    pendingBallsRef.current.clear();
+    recoveryInFlightRef.current = false;
+    seenChatIdsRef.current = new Set();
+    setLastSeq(0);
     setIsLoading(true);
     setError(null);
     setConnectionState('connecting');
 
-    // Hydrate initial snapshots via REST (scoreboard, recent balls, commentary, chat, leaderboard)
+    const drainPendingBalls = () => {
+      let advanced = false;
+      while (pendingBallsRef.current.has(lastSeqRef.current + 1)) {
+        const nextSeq = lastSeqRef.current + 1;
+        const ball = pendingBallsRef.current.get(nextSeq);
+        if (!ball) break;
+
+        pendingBallsRef.current.delete(nextSeq);
+        lastSeqRef.current = nextSeq;
+        advanced = true;
+        writeStoredSeq(matchId, nextSeq);
+        setBalls((prev) =>
+          [ball, ...prev.filter((item) => item.seq !== ball.seq)]
+            .sort((left, right) => right.seq - left.seq)
+            .slice(0, MAX_DISPLAY_BALLS)
+        );
+        setLastUpdatedAt(new Date().toISOString());
+        scheduleScoreboardRefresh();
+      }
+
+      if (advanced) setLastSeq(lastSeqRef.current);
+      const hasLaterBall = [...pendingBallsRef.current.keys()].some(
+        (seq) => seq > lastSeqRef.current + 1
+      );
+      if (hasLaterBall) void recoverMissingBalls();
+    };
+
+    async function recoverMissingBalls(): Promise<void> {
+      if (!active || recoveryInFlightRef.current) return;
+      recoveryInFlightRef.current = true;
+      try {
+        const response = await api.getBallsSince(matchId, lastSeqRef.current);
+        for (const ball of response.balls) {
+          if (ball.seq > lastSeqRef.current && !pendingBallsRef.current.has(ball.seq)) {
+            pendingBallsRef.current.set(ball.seq, ball);
+          }
+        }
+        drainPendingBalls();
+      } catch (err) {
+        if (active) {
+          setError(err instanceof Error ? err.message : 'Unable to recover missed deliveries');
+        }
+      } finally {
+        recoveryInFlightRef.current = false;
+        const stillHasGap = [...pendingBallsRef.current.keys()].some(
+          (seq) => seq > lastSeqRef.current + 1
+        );
+        if (active && stillHasGap && !recoveryTimerRef.current) {
+          recoveryTimerRef.current = setTimeout(() => {
+            recoveryTimerRef.current = null;
+            void recoverMissingBalls();
+          }, 500);
+        }
+      }
+    }
+
+    const enqueueBall = (ball: BallData) => {
+      if (!active || !Number.isSafeInteger(ball.seq) || ball.seq <= lastSeqRef.current) return;
+      pendingBallsRef.current.set(ball.seq, ball);
+      drainPendingBalls();
+    };
+
+    // Hydrate snapshots through REST; balls are reconciled by contiguous sequence, not max seq.
     Promise.allSettled([
       api.getScoreboard(matchId),
       api.getBallsSince(matchId, 0),
@@ -131,20 +273,9 @@ export function useMatchSocket(matchId: string): UseMatchSocketResult {
       }
 
       if (ballsRes.status === 'fulfilled') {
-        const allBalls = ballsRes.value.balls;
-        let maxSeq = 0;
-        for (const b of allBalls) {
-          seenSeqsRef.current.add(b.seq);
-          if (b.seq > maxSeq) maxSeq = b.seq;
-        }
-        // Align to authoritative server lastSeq (handles fresh DB restarts cleanly).
-        if (sbRes.status === 'fulfilled') {
-          maxSeq = Math.max(maxSeq, sbRes.value.scoreboard.lastSeq);
-        }
-        lastSeqRef.current = maxSeq;
-        setLastSeq(maxSeq);
-        writeStoredSeq(matchId, maxSeq);
-        setBalls([...allBalls].slice(-MAX_DISPLAY_BALLS).reverse());
+        for (const ball of ballsRes.value.balls) enqueueBall(ball);
+      } else {
+        setError(ballsRes.reason instanceof Error ? ballsRes.reason.message : 'Unable to load deliveries');
       }
 
       if (commRes.status === 'fulfilled') {
@@ -156,9 +287,7 @@ export function useMatchSocket(matchId: string): UseMatchSocketResult {
       }
 
       if (chatRes.status === 'fulfilled') {
-        for (const msg of chatRes.value.messages) {
-          seenChatIdsRef.current.add(msg.id);
-        }
+        for (const msg of chatRes.value.messages) seenChatIdsRef.current.add(msg.id);
         setChatMessages(chatRes.value.messages);
       }
 
@@ -169,97 +298,104 @@ export function useMatchSocket(matchId: string): UseMatchSocketResult {
       setIsLoading(false);
     });
 
-    // Establish Socket.IO connection at /ws?matchId=<id>&since=<seq>
-    // Attach listeners IMMEDIATELY before handshake completes so early replay events are never missed.
-    const socket: Socket = io(WS_BASE_URL, {
-      path: '/ws',
-      query: { matchId, since: String(storedSeq) },
-      transports: ['websocket', 'polling'],
-      reconnection: true,
-      reconnectionAttempts: Infinity,
-      reconnectionDelay: 500,
-      reconnectionDelayMax: 4000,
-    });
+    const handleMessage = (event: MessageEvent<string>) => {
+      if (!active || typeof event.data !== 'string') return;
 
-    const handleBall = (msg: BallBroadcastMessage) => {
-      if (!active || msg.matchId !== matchId) return;
-      if (seenSeqsRef.current.has(msg.seq)) return;
-      seenSeqsRef.current.add(msg.seq);
-
-      if (msg.seq > lastSeqRef.current) {
-        lastSeqRef.current = msg.seq;
-        setLastSeq(msg.seq);
-        writeStoredSeq(matchId, msg.seq);
+      let message: Record<string, unknown>;
+      try {
+        const parsed: unknown = JSON.parse(event.data);
+        if (!isRecord(parsed)) return;
+        message = parsed;
+      } catch {
+        setError('Received an invalid realtime message');
+        return;
       }
 
-      setBalls((prev) => {
-        if (prev.some((b) => b.seq === msg.seq)) return prev;
-        return [msg.data, ...prev].sort((a, b) => b.seq - a.seq).slice(0, MAX_DISPLAY_BALLS);
-      });
-      setLastUpdatedAt(new Date().toISOString());
-      scheduleScoreboardRefresh();
+      if (message.matchId !== matchId) return;
+      if (
+        message.type === 'ball' &&
+        Number.isSafeInteger(message.seq) &&
+        isBallData(message.data) &&
+        message.data.seq === message.seq
+      ) {
+        enqueueBall(message.data);
+        return;
+      }
+
+      if (message.type === 'commentary' && isCommentaryItem(message)) {
+        setCommentaryBySeq((prev) => ({
+          ...prev,
+          [message.seq]: message,
+        }));
+      } else if (message.type === 'chat' && isChatMessage(message)) {
+        appendChatMessage(message);
+      } else if (
+        message.type === 'leaderboard' &&
+        Array.isArray(message.leaderboard) &&
+        message.leaderboard.every(isLeaderboardEntry)
+      ) {
+        setLeaderboard(message.leaderboard);
+      }
     };
 
-    const handleCommentary = (payload: CommentaryItem) => {
-      if (!active || payload.matchId !== matchId) return;
-      setCommentaryBySeq((prev) => ({ ...prev, [payload.seq]: payload }));
+    const connect = () => {
+      if (!active || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        setConnectionState('offline');
+        return;
+      }
+
+      const since = firstConnection ? storedSeq : lastSeqRef.current;
+      firstConnection = false;
+      try {
+        const socket = new WebSocket(createWebSocketUrl(matchId, since));
+        currentSocket = socket;
+        setConnectionState(reconnectAttempt === 0 ? 'connecting' : 'reconnecting');
+
+        socket.addEventListener('open', () => {
+          if (!active || currentSocket !== socket) return;
+          reconnectAttempt = 0;
+          setConnectionState('connected');
+          setError(null);
+        });
+        socket.addEventListener('message', handleMessage);
+        socket.addEventListener('error', () => {
+          if (active && currentSocket === socket) {
+            setConnectionState(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'reconnecting');
+          }
+        });
+        socket.addEventListener('close', () => {
+          if (!active || currentSocket !== socket) return;
+          currentSocket = null;
+          if (typeof navigator !== 'undefined' && !navigator.onLine) {
+            setConnectionState('offline');
+            return;
+          }
+          setConnectionState('reconnecting');
+          const delayMs = Math.min(500 * (2 ** reconnectAttempt), 4000);
+          reconnectAttempt += 1;
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            connect();
+          }, delayMs);
+        });
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to open realtime connection');
+        setConnectionState('offline');
+      }
     };
-
-    const handleChat = (payload: ChatMessage) => {
-      if (!active || payload.matchId !== matchId) return;
-      appendChatMessage(payload);
-    };
-
-    const handleLeaderboard = (payload: LeaderboardUpdatePayload) => {
-      if (!active || payload.matchId !== matchId) return;
-      setLeaderboard(payload.leaderboard);
-    };
-
-    // Register event listeners BEFORE connect resolves!
-    socket.on('ball', handleBall);
-    socket.on('commentary', handleCommentary);
-    socket.on('chat', handleChat);
-    socket.on('leaderboard', handleLeaderboard);
-
-    socket.on('connect', () => {
-      if (!active) return;
-      setConnectionState('connected');
-      setError(null);
-    });
-
-    socket.on('disconnect', () => {
-      if (!active) return;
-      setConnectionState(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'reconnecting');
-    });
-
-    socket.on('connect_error', () => {
-      if (!active) return;
-      setConnectionState(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'reconnecting');
-    });
-
-    // Always send the LATEST persisted seq on automatic reconnection.
-    socket.io.on('reconnect_attempt', () => {
-      if (!active) return;
-      setConnectionState('reconnecting');
-      socket.io.opts.query = {
-        matchId,
-        since: String(lastSeqRef.current),
-      };
-    });
 
     const onOnline = () => {
-      if (!active) return;
-      if (!socket.connected) {
-        socket.io.opts.query = { matchId, since: String(lastSeqRef.current) };
-        setConnectionState('reconnecting');
-        socket.connect();
-      }
+      if (!active || (currentSocket && currentSocket.readyState <= WebSocket.OPEN) || reconnectTimer) return;
+      setConnectionState('reconnecting');
+      connect();
     };
     const onOffline = () => {
       if (!active) return;
       setConnectionState('offline');
+      currentSocket?.close();
     };
 
+    connect();
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
 
@@ -267,15 +403,16 @@ export function useMatchSocket(matchId: string): UseMatchSocketResult {
       active = false;
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (recoveryTimerRef.current) {
+        clearTimeout(recoveryTimerRef.current);
+        recoveryTimerRef.current = null;
+      }
       if (scoreboardTimerRef.current) {
         clearTimeout(scoreboardTimerRef.current);
         scoreboardTimerRef.current = null;
       }
-      socket.off('ball', handleBall);
-      socket.off('commentary', handleCommentary);
-      socket.off('chat', handleChat);
-      socket.off('leaderboard', handleLeaderboard);
-      socket.disconnect();
+      currentSocket?.close();
     };
   }, [matchId, appendChatMessage, scheduleScoreboardRefresh]);
 

@@ -2,7 +2,13 @@ import React from 'react';
 import { Wifi, WifiOff, RefreshCw } from 'lucide-react';
 import { ConnectionState } from '@/hooks/useMatchSocket';
 
-export function LiveBadge({ state }: { state: ConnectionState }) {
+export function LiveBadge({
+  state,
+  simulation = false,
+}: {
+  state: ConnectionState;
+  simulation?: boolean;
+}) {
   if (state === 'connected') {
     return (
       <span
@@ -16,6 +22,11 @@ export function LiveBadge({ state }: { state: ConnectionState }) {
         </span>
         <Wifi className="h-3.5 w-3.5" aria-hidden="true" />
         LIVE
+        {simulation && (
+          <span className="rounded-md border border-amber-400/30 bg-amber-500/10 px-1.5 py-0.5 text-[9px]">
+            SIMULATION
+          </span>
+        )}
       </span>
     );
   }
@@ -29,6 +40,11 @@ export function LiveBadge({ state }: { state: ConnectionState }) {
       >
         <WifiOff className="h-3.5 w-3.5" aria-hidden="true" />
         OFFLINE
+        {simulation && (
+          <span className="rounded-md border border-amber-400/30 bg-amber-500/10 px-1.5 py-0.5 text-[9px]">
+            SIMULATION
+          </span>
+        )}
       </span>
     );
   }
@@ -41,6 +57,11 @@ export function LiveBadge({ state }: { state: ConnectionState }) {
     >
       <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
       {state === 'reconnecting' ? 'RECONNECTING' : 'CONNECTING'}
+      {simulation && (
+        <span className="rounded-md border border-amber-400/30 bg-amber-500/10 px-1.5 py-0.5 text-[9px]">
+          SIMULATION
+        </span>
+      )}
     </span>
   );
 }

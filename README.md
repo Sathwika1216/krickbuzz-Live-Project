@@ -1,14 +1,14 @@
 # Krikbuzz Live
 
-Real-time cricket match centre built with **Next.js**, **Node.js + Express + Socket.IO**, **PostgreSQL (Supabase)**, **Prisma ORM**, and **Gemini / Groq AI**.
+Real-time cricket match centre built with **Next.js**, **Node.js + Express + native WebSockets (`ws`)**, **PostgreSQL (Supabase)**, **Prisma ORM**, and **Gemini / Groq AI**.
 
 ## Architecture
 
 ```text
 Next.js Frontend (Vercel)
-   │  REST API + Socket.IO (/ws?matchId=<id>&since=<seq>)
+   │  REST API + WebSocket (/ws?matchId=<id>&since=<seq>)
    ▼
-Node.js + Express + Socket.IO Backend (Render)
+Node.js + Express + WebSocket Backend (Render)
    ├── auth          JWT + bcrypt + fan/admin RBAC
    ├── scoring       Pure cricket scoring engine
    ├── matches       Match list, replay API, scoreboard aggregation
@@ -24,8 +24,8 @@ PostgreSQL (Supabase / local Docker)
 
 ## Folder Structure
 
-- `backend/` — Express, TypeScript, Socket.IO, Prisma schema & migrations, Vitest tests
-- `frontend/` — Next.js App Router, React, TypeScript, Tailwind CSS, Socket.IO Client (Milestone 8)
+- `backend/` — Express, TypeScript, `ws`, Prisma schema & migrations, Vitest tests
+- `frontend/` — Next.js App Router, React, TypeScript, Tailwind CSS, native browser WebSocket
 - `scripts/` — Load testing & operational scripts (Milestone 9)
 - `docker-compose.yml` — Optional local PostgreSQL 16 database for development & testing
 
@@ -119,8 +119,9 @@ services in your own Supabase, Render, and Vercel accounts; never commit their s
    `CORS_ORIGIN` must be the exact frontend origin, for example
    `https://krikbuzz-live.vercel.app`; multiple allowed origins can be comma-separated.
    The blueprint generates `JWT_SECRET`. The start command applies checked-in Prisma
-   migrations, idempotently seeds the `demo` match, then starts the HTTP and Socket.IO
-   server. Add `GEMINI_API_KEY` or `GROQ_API_KEY` in the Render dashboard if AI provider
+   migrations, idempotently seeds the `demo` match, then starts the HTTP and WebSocket
+   server. The `demo` match is an automatically simulated feed, labeled **SIMULATION** in
+   the interface. Add `GEMINI_API_KEY` or `GROQ_API_KEY` in the Render dashboard if AI provider
    features should use a live model; AI credentials belong only on the backend.
 3. **Create the Vercel frontend.** Import the same repository and set the project Root
    Directory to `frontend`. Set these environment variables for Production (and Preview if
@@ -129,8 +130,8 @@ services in your own Supabase, Render, and Vercel accounts; never commit their s
    - `NEXT_PUBLIC_WS_URL=https://<render-service>.onrender.com`
 
    These are public service URLs, not secrets, and are embedded at frontend build time.
-   Redeploy Vercel after changing them. HTTPS is intentional; Socket.IO will use secure
-   WebSockets in the browser.
+   Redeploy Vercel after changing them. HTTPS is intentional; the browser uses secure
+   `wss://` for the WebSocket connection.
 4. **Finalize CORS and verify.** Set Render `CORS_ORIGIN` to the Vercel production origin
    (plus any exact preview/custom-domain origins that should be allowed), then redeploy
    Render. Check `https://<render-service>.onrender.com/api/health`, load the Vercel site,
@@ -147,8 +148,8 @@ services in your own Supabase, Render, and Vercel accounts; never commit their s
    ```
 
 The Render service should remain at one instance: simulator singleton state and the
-Socket.IO hub are currently process-local. Horizontal scaling requires the planned shared
-simulator coordination and Socket.IO Redis adapter. The deployment configuration is
+WebSocket hub are currently process-local. Horizontal scaling requires shared simulator
+coordination and a cross-instance message bus. The deployment configuration is
 prepared, but no cloud deployment or deployed load test is claimed until it is run against
 your service.
 
@@ -157,7 +158,7 @@ your service.
 - [x] Milestone 1: Project setup, folder structure, Prisma schema, health endpoint
 - [x] Milestone 2: Authentication, JWT, and roles
 - [x] Milestone 3: Cricket scoring engine and persistent ball simulator
-- [x] Milestone 4: Socket.IO broadcasting, sequence ordering, and reconnect replay
+- [x] Milestone 4: WebSocket broadcasting, sequence ordering, and reconnect replay
 - [x] Milestone 5: Predictions and leaderboard
 - [x] Milestone 6: Fan chat, rate limiting, and AI moderation
 - [x] Milestone 7: AI commentary and Ask the Match

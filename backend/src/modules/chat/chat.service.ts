@@ -85,7 +85,7 @@ export class ChatService {
     });
     const payload = toBroadcastPayload(saved);
 
-    // 4. Broadcast via Socket.IO room ONLY after moderation & persistence succeed.
+    // 4. Broadcast only after moderation and persistence succeed.
     for (const listener of this.listeners) {
       listener(params.matchId, payload);
     }

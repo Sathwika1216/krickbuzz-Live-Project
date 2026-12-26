@@ -19,7 +19,7 @@ export default function LeaderboardPage() {
               : 'Live fan prediction rankings'}
           </p>
         </div>
-        <LiveBadge state={connectionState} />
+        <LiveBadge state={connectionState} simulation />
       </div>
       <LeaderboardPanel entries={leaderboard} />
     </div>

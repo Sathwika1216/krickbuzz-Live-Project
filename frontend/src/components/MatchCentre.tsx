@@ -81,6 +81,7 @@ export function MatchCentre({
         lastSeq={lastSeq}
         lastUpdatedAt={lastUpdatedAt}
         isLoading={isLoading}
+        simulation={matchId === 'demo'}
       />
 
       {/* Main Split Layout */}

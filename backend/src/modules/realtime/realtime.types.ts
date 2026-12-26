@@ -1,6 +1,8 @@
 import { BallRecord, PersistedBallResult } from '../matches/matches.types';
 import { formatBallOver } from '../scoring/scoring.engine';
 
+export type RealtimeEventName = 'chat' | 'commentary' | 'leaderboard';
+
 export interface BallBroadcastData {
   id: string;
   matchId: string;

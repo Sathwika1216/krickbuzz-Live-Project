@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import http from 'http';
 import { AddressInfo } from 'net';
-import { io as createClient, Socket as ClientSocket } from 'socket.io-client';
+import WebSocket from 'ws';
 import request from 'supertest';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app';
@@ -45,7 +45,6 @@ import {
   PredictionsRepository,
 } from '../src/modules/predictions/predictions.types';
 import { RealtimeHub, WS_PATH } from '../src/modules/realtime/realtime.hub';
-import { BallBroadcastMessage } from '../src/modules/realtime/realtime.types';
 import { SimulatorService } from '../src/modules/simulator/simulator.service';
 
 const TEST_JWT_SECRET = 'integration-test-jwt-secret-key-min-32-chars';
@@ -276,13 +275,28 @@ async function waitUntil(pred: () => boolean, timeoutMs = 4000): Promise<void> {
   }
 }
 
+function createRealtimeClient(baseUrl: string, matchId: string, since: number): WebSocket {
+  const url = new URL(WS_PATH, baseUrl);
+  url.protocol = 'ws:';
+  url.searchParams.set('matchId', matchId);
+  url.searchParams.set('since', String(since));
+  return new WebSocket(url);
+}
+
+function waitForWebSocketOpen(socket: WebSocket): Promise<void> {
+  return new Promise((resolve, reject) => {
+    socket.once('open', resolve);
+    socket.once('error', reject);
+  });
+}
+
 describe('End-to-End Full-Stack Integration (Milestone 9)', () => {
   let server: http.Server;
   let hub: RealtimeHub;
   let baseUrl: string;
   let authRepo: MemAuthRepo;
   let matchService: MatchService;
-  let sockets: ClientSocket[] = [];
+  let sockets: WebSocket[] = [];
   const scriptedRuns = [1, 2, 0, 4, 0, 1, 6, 4]; // Over 1 totals 8 runs ('6-10')
   let scriptIdx = 0;
 
@@ -374,14 +388,13 @@ describe('End-to-End Full-Stack Integration (Milestone 9)', () => {
 
   afterEach(async () => {
     for (const s of sockets) {
-      s.disconnect();
-      s.close();
+      s.terminate();
     }
     await hub.close();
     await new Promise<void>((r) => server.close(() => r()));
   });
 
-  it('completes full fan lifecycle across REST + Socket.IO contracts', async () => {
+  it('completes full fan lifecycle across REST + native WebSocket contracts', async () => {
     // 1. Health check
     const health = await request(baseUrl).get('/api/health');
     expect(health.status).toBe(200);
@@ -427,29 +440,27 @@ describe('End-to-End Full-Stack Integration (Milestone 9)', () => {
       ).status
     ).toBe(403);
 
-    // 3. Connect Socket.IO client (listeners attached before connect!)
+    // 3. Connect a raw WebSocket client and dispatch each JSON event by type.
     const receivedBalls: number[] = [];
     const receivedCommentary: CommentaryBroadcastPayload[] = [];
     const receivedChat: ChatBroadcastPayload[] = [];
     let liveLeaderboard: LeaderboardEntry[] = [];
 
-    const fanSocket = createClient(baseUrl, {
-      path: WS_PATH,
-      query: { matchId: 'demo', since: '0' },
-      transports: ['websocket'],
-      reconnection: false,
-    });
+    const fanSocket = createRealtimeClient(baseUrl, 'demo', 0);
     sockets.push(fanSocket);
-    fanSocket.on('ball', (msg: BallBroadcastMessage) => receivedBalls.push(msg.seq));
-    fanSocket.on('commentary', (c: CommentaryBroadcastPayload) => receivedCommentary.push(c));
-    fanSocket.on('chat', (m: ChatBroadcastPayload) => receivedChat.push(m));
-    fanSocket.on('leaderboard', (p: { leaderboard: LeaderboardEntry[] }) => {
-      liveLeaderboard = p.leaderboard;
+    fanSocket.on('message', (data) => {
+      const message = JSON.parse(data.toString()) as Record<string, unknown>;
+      if (message.type === 'ball' && typeof message.seq === 'number') {
+        receivedBalls.push(message.seq);
+      } else if (message.type === 'commentary') {
+        receivedCommentary.push(message as unknown as CommentaryBroadcastPayload);
+      } else if (message.type === 'chat') {
+        receivedChat.push(message as unknown as ChatBroadcastPayload);
+      } else if (message.type === 'leaderboard' && Array.isArray(message.leaderboard)) {
+        liveLeaderboard = message.leaderboard as LeaderboardEntry[];
+      }
     });
-    await new Promise<void>((resolve, reject) => {
-      fanSocket.once('connect', () => resolve());
-      fanSocket.once('connect_error', reject);
-    });
+    await waitForWebSocketOpen(fanSocket);
     await new Promise((r) => setTimeout(r, 40));
 
     // 4. Submit predictions before Over 1 starts
@@ -540,7 +551,6 @@ describe('End-to-End Full-Stack Integration (Milestone 9)', () => {
     expect(askRes.body.answer).toContain('8.00');
 
     // 8. Disconnect & reconnect replay (seq 7, 8)
-    fanSocket.disconnect();
     fanSocket.close();
     await new Promise((r) => setTimeout(r, 30));
 
@@ -552,18 +562,13 @@ describe('End-to-End Full-Stack Integration (Milestone 9)', () => {
     }
 
     const replayed: number[] = [];
-    const reconnectSocket = createClient(baseUrl, {
-      path: WS_PATH,
-      query: { matchId: 'demo', since: '6' },
-      transports: ['websocket'],
-      reconnection: false,
-    });
+    const reconnectSocket = createRealtimeClient(baseUrl, 'demo', 6);
     sockets.push(reconnectSocket);
-    reconnectSocket.on('ball', (msg: BallBroadcastMessage) => replayed.push(msg.seq));
-    await new Promise<void>((resolve, reject) => {
-      reconnectSocket.once('connect', () => resolve());
-      reconnectSocket.once('connect_error', reject);
+    reconnectSocket.on('message', (data) => {
+      const message = JSON.parse(data.toString()) as Record<string, unknown>;
+      if (message.type === 'ball' && typeof message.seq === 'number') replayed.push(message.seq);
     });
+    await waitForWebSocketOpen(reconnectSocket);
 
     await waitUntil(() => replayed.length === 2);
     expect(replayed).toEqual([7, 8]);

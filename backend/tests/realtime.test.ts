@@ -1,12 +1,13 @@
-import crypto from 'crypto';
-import http from 'http';
-import { AddressInfo } from 'net';
-import { io as createClient, Socket as ClientSocket } from 'socket.io-client';
+import crypto from 'node:crypto';
+import http from 'node:http';
+import { AddressInfo } from 'node:net';
+import WebSocket from 'ws';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { AppError } from '../src/middleware/errorHandler';
 import { MatchService } from '../src/modules/matches/matches.service';
 import {
   BallDraft,
+  BallPersistedListener,
   BallRecord,
   MatchRecord,
   MatchRepository,
@@ -26,8 +27,24 @@ class InMemoryMatchRepository implements MatchRepository {
     this.balls.set(match.id, []);
   }
 
+  setLastSeq(matchId: string, lastSeq: number): void {
+    const match = this.matches.get(matchId);
+    if (match) this.matches.set(matchId, { ...match, lastSeq });
+  }
+
+  seedBall(ball: BallRecord): void {
+    this.balls.set(ball.matchId, [...(this.balls.get(ball.matchId) ?? []), ball]);
+  }
+
+  removeBall(matchId: string, seq: number): BallRecord | undefined {
+    const current = this.balls.get(matchId) ?? [];
+    const removed = current.find((ball) => ball.seq === seq);
+    this.balls.set(matchId, current.filter((ball) => ball.seq !== seq));
+    return removed;
+  }
+
   async listMatches(): Promise<MatchRecord[]> {
-    return Array.from(this.matches.values()).map((m) => ({ ...m }));
+    return Array.from(this.matches.values()).map((match) => ({ ...match }));
   }
 
   async findMatchById(id: string): Promise<MatchRecord | null> {
@@ -37,17 +54,17 @@ class InMemoryMatchRepository implements MatchRepository {
 
   async getBallsSince(matchId: string, sinceSeq: number): Promise<BallRecord[]> {
     if (this.getBallsSinceDelayMs > 0) {
-      await new Promise((r) => setTimeout(r, this.getBallsSinceDelayMs));
+      await new Promise((resolve) => setTimeout(resolve, this.getBallsSinceDelayMs));
     }
     return (this.balls.get(matchId) ?? [])
-      .filter((b) => b.seq > sinceSeq)
-      .sort((a, b) => a.seq - b.seq);
+      .filter((ball) => ball.seq > sinceSeq)
+      .sort((left, right) => left.seq - right.seq);
   }
 
   async getCycleBalls(matchId: string, cycleNumber: number): Promise<BallRecord[]> {
     return (this.balls.get(matchId) ?? [])
-      .filter((b) => b.cycleNumber === cycleNumber)
-      .sort((a, b) => a.seq - b.seq);
+      .filter((ball) => ball.cycleNumber === cycleNumber)
+      .sort((left, right) => left.seq - right.seq);
   }
 
   async appendBallAtomic(
@@ -72,9 +89,8 @@ class InMemoryMatchRepository implements MatchRepository {
     await previousLock;
     try {
       const match = this.matches.get(matchId);
-      if (!match) {
-        throw new AppError(404, `Match '${matchId}' not found`, 'MATCH_NOT_FOUND');
-      }
+      if (!match) throw new AppError(404, `Match '${matchId}' not found`, 'MATCH_NOT_FOUND');
+
       const lockedMatch: MatchRecord = {
         ...match,
         lastSeq: match.lastSeq + 1,
@@ -82,8 +98,8 @@ class InMemoryMatchRepository implements MatchRepository {
       };
       const allBalls = this.balls.get(matchId) ?? [];
       const currentCycleBalls = allBalls
-        .filter((b) => b.cycleNumber === lockedMatch.cycleNumber)
-        .sort((a, b) => a.seq - b.seq);
+        .filter((ball) => ball.cycleNumber === lockedMatch.cycleNumber)
+        .sort((left, right) => left.seq - right.seq);
       const decision = buildDraft(lockedMatch, currentCycleBalls);
       const persistedBall: BallRecord = {
         id: crypto.randomUUID(),
@@ -114,6 +130,29 @@ class InMemoryMatchRepository implements MatchRepository {
   }
 }
 
+class ControlledMatchService extends MatchService {
+  private readonly realtimeListeners = new Set<BallPersistedListener>();
+
+  override onBallPersisted(listener: BallPersistedListener): () => void {
+    this.realtimeListeners.add(listener);
+    return () => this.realtimeListeners.delete(listener);
+  }
+
+  async persistOnly(): Promise<PersistedBallResult> {
+    return super.recordSimulatedDelivery('demo', SINGLE_OUTCOME);
+  }
+
+  async persistAndPublish(): Promise<PersistedBallResult> {
+    const result = await this.persistOnly();
+    await this.publish(result);
+    return result;
+  }
+
+  async publish(result: PersistedBallResult): Promise<void> {
+    for (const listener of this.realtimeListeners) await listener(result);
+  }
+}
+
 const SINGLE_OUTCOME = {
   runs: 1,
   batsmanRuns: 1,
@@ -124,65 +163,64 @@ const SINGLE_OUTCOME = {
   wicketType: null,
 };
 
+function createUrl(baseUrl: string, matchId: string, since: string | number): URL {
+  const url = new URL(WS_PATH, baseUrl);
+  url.protocol = 'ws:';
+  url.searchParams.set('matchId', matchId);
+  url.searchParams.set('since', String(since));
+  return url;
+}
+
 function connectClient(
   baseUrl: string,
   matchId: string,
-  since: number,
-  onBall?: (msg: BallBroadcastMessage) => void
-): Promise<ClientSocket> {
+  since: string | number,
+  onBall?: (message: BallBroadcastMessage) => void
+): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
-    const socket = createClient(baseUrl, {
-      path: WS_PATH,
-      query: { matchId, since: String(since) },
-      transports: ['websocket'],
-      reconnection: false,
-      timeout: 5000,
-    });
+    const socket = new WebSocket(createUrl(baseUrl, matchId, since));
     if (onBall) {
-      socket.on('ball', onBall);
+      socket.on('message', (data, isBinary) => {
+        if (isBinary) return;
+        const message = JSON.parse(data.toString()) as BallBroadcastMessage;
+        if (message.type === 'ball') onBall(message);
+      });
     }
-    const onConnect = () => {
-      socket.off('connect_error', onError);
-      resolve(socket);
-    };
-    const onError = (err: Error) => {
-      socket.off('connect', onConnect);
-      socket.close();
-      reject(err);
-    };
-    socket.once('connect', onConnect);
-    socket.once('connect_error', onError);
+    socket.once('open', () => resolve(socket));
+    socket.once('unexpected-response', (_request, response) => {
+      response.resume();
+      reject(new Error(`WebSocket handshake failed with HTTP ${response.statusCode}`));
+    });
+    socket.once('error', (error) => reject(error));
   });
 }
 
-function waitForSeq(received: number[], targetCount: number, timeoutMs = 4000): Promise<void> {
+function waitForCount(received: number[], expected: number, timeoutMs = 4000): Promise<void> {
   return new Promise((resolve, reject) => {
-    const start = Date.now();
+    const startedAt = Date.now();
     const timer = setInterval(() => {
-      if (received.length >= targetCount) {
+      if (received.length >= expected) {
         clearInterval(timer);
         resolve();
-        return;
-      }
-      if (Date.now() - start > timeoutMs) {
+      } else if (Date.now() - startedAt > timeoutMs) {
         clearInterval(timer);
-        reject(new Error(`Timed out waiting for ${targetCount} balls (got ${received.length})`));
+        reject(new Error(`Timed out waiting for ${expected} balls (received ${received.length})`));
       }
     }, 10);
   });
 }
 
-describe('Real-Time Socket.IO Hub (M3)', () => {
+describe('Native WebSocket realtime hub', () => {
   let matchRepo: InMemoryMatchRepository;
-  let matchService: MatchService;
+  let matchService: ControlledMatchService;
   let server: http.Server;
   let hub: RealtimeHub;
   let baseUrl: string;
-  const openSockets: ClientSocket[] = [];
+  const openSockets: WebSocket[] = [];
 
-  const track = (s: ClientSocket) => {
-    openSockets.push(s);
-    return s;
+  const track = (socket: WebSocket) => {
+    openSockets.push(socket);
+    return socket;
   };
 
   beforeEach(async () => {
@@ -200,68 +238,55 @@ describe('Real-Time Socket.IO Hub (M3)', () => {
       createdAt: new Date(),
       updatedAt: new Date(),
     });
-    matchService = new MatchService(matchRepo);
+    matchService = new ControlledMatchService(matchRepo);
     server = http.createServer();
-    hub = new RealtimeHub(server, matchService, { gapFlushMs: 120 });
+    hub = new RealtimeHub(server, matchService);
 
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const address = server.address() as AddressInfo;
     baseUrl = `http://127.0.0.1:${address.port}`;
   });
 
   afterEach(async () => {
-    while (openSockets.length > 0) {
-      const s = openSockets.pop()!;
-      if (s.connected) s.disconnect();
-      s.close();
-    }
+    for (const socket of openSockets.splice(0)) socket.terminate();
     await hub.close();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
-  it('validates matchId and since query parameters during handshake', async () => {
-    await expect(connectClient(baseUrl, '', 0)).rejects.toThrow(/matchId/i);
-    await expect(connectClient(baseUrl, 'unknown-match', 0)).rejects.toThrow(/not found/i);
+  it('rejects invalid query parameters and unknown matches during the HTTP upgrade', async () => {
+    await expect(connectClient(baseUrl, '', 0)).rejects.toThrow('HTTP 400');
+    await expect(connectClient(baseUrl, 'demo', '-5')).rejects.toThrow('HTTP 400');
+    await expect(connectClient(baseUrl, 'unknown-match', 0)).rejects.toThrow('HTTP 404');
 
+    const url = new URL(WS_PATH, baseUrl);
+    url.protocol = 'ws:';
+    url.searchParams.set('matchId', 'demo');
     await expect(
-      new Promise((resolve, reject) => {
-        const s = createClient(baseUrl, {
-          path: WS_PATH,
-          query: { matchId: 'demo', since: '-5' },
-          transports: ['websocket'],
-          reconnection: false,
+      new Promise<WebSocket>((_resolve, reject) => {
+        const socket = new WebSocket(url);
+        socket.once('unexpected-response', (_request, response) => {
+          response.resume();
+          reject(new Error(`HTTP ${response.statusCode}`));
         });
-        s.once('connect', () => {
-          s.close();
-          resolve(true);
-        });
-        s.once('connect_error', (err) => {
-          s.close();
-          reject(err);
-        });
+        socket.once('error', reject);
       })
-    ).rejects.toThrow(/since/i);
+    ).rejects.toThrow('HTTP 400');
   });
 
-  it('broadcasts exact { type: "ball", seq, matchId, data } contract', async () => {
+  it('broadcasts plain JSON ball messages with the required type and increasing sequence', async () => {
     const messages: BallBroadcastMessage[] = [];
     const receivedSeqs: number[] = [];
-    track(
-      await connectClient(baseUrl, 'demo', 0, (msg) => {
-        messages.push(msg);
-        receivedSeqs.push(msg.seq);
-      })
-    );
+    track(await connectClient(baseUrl, 'demo', 0, (message) => {
+      messages.push(message);
+      receivedSeqs.push(message.seq);
+    }));
 
-    await new Promise((r) => setTimeout(r, 30));
-    await matchService.recordSimulatedDelivery('demo', SINGLE_OUTCOME);
-    await waitForSeq(receivedSeqs, 1);
+    await matchService.persistAndPublish();
+    await matchService.persistAndPublish();
+    await waitForCount(receivedSeqs, 2);
 
-    expect(messages[0]).toMatchObject({
-      type: 'ball',
-      seq: 1,
-      matchId: 'demo',
-    });
+    expect(receivedSeqs).toEqual([1, 2]);
+    expect(messages[0]).toMatchObject({ type: 'ball', seq: 1, matchId: 'demo' });
     expect(messages[0].data).toMatchObject({
       matchId: 'demo',
       seq: 1,
@@ -274,157 +299,118 @@ describe('Real-Time Socket.IO Hub (M3)', () => {
     });
   });
 
-  it('synchronizes replay and live deliveries with zero gaps and zero duplicates during slow DB replay', async () => {
-    // Seed balls 1..5 before client connects
-    for (let i = 0; i < 5; i += 1) {
-      await matchService.recordSimulatedDelivery('demo', SINGLE_OUTCOME);
-    }
-
-    // Slow down DB replay query to widen the race window dramatically
+  it('replays missed balls before buffering live balls during a slow database replay', async () => {
+    for (let i = 0; i < 5; i += 1) await matchService.persistAndPublish();
     matchRepo.getBallsSinceDelayMs = 100;
 
-    const socket = track(
-      createClient(baseUrl, {
-        path: WS_PATH,
-        query: { matchId: 'demo', since: '2' },
-        transports: ['websocket'],
-        reconnection: false,
-      })
-    );
-
     const receivedSeqs: number[] = [];
-    socket.on('ball', (msg: BallBroadcastMessage) => receivedSeqs.push(msg.seq));
+    track(await connectClient(baseUrl, 'demo', 2, (message) => receivedSeqs.push(message.seq)));
 
-    await new Promise<void>((resolve, reject) => {
-      socket.once('connect', () => resolve());
-      socket.once('connect_error', reject);
-    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    for (let i = 0; i < 3; i += 1) await matchService.persistAndPublish();
+    await waitForCount(receivedSeqs, 6);
 
-    // While the 100ms DB replay query is still in flight, emit balls 6, 7, 8 live!
-    await new Promise((r) => setTimeout(r, 20));
-    await matchService.recordSimulatedDelivery('demo', SINGLE_OUTCOME); // 6
-    await matchService.recordSimulatedDelivery('demo', SINGLE_OUTCOME); // 7
-    await matchService.recordSimulatedDelivery('demo', SINGLE_OUTCOME); // 8
-
-    await waitForSeq(receivedSeqs, 6); // expected 3,4,5,6,7,8
-
-    // Emit one more live ball after transition to live room
-    await matchService.recordSimulatedDelivery('demo', SINGLE_OUTCOME); // 9
-    await waitForSeq(receivedSeqs, 7);
-
+    await matchService.persistAndPublish();
+    await waitForCount(receivedSeqs, 7);
     expect(receivedSeqs).toEqual([3, 4, 5, 6, 7, 8, 9]);
   });
 
-  it('reorders out-of-order concurrent deliveries strictly in ascending seq order', async () => {
-    const socket = track(await connectClient(baseUrl, 'demo', 0));
+  it('clamps a reconnect cursor beyond the current sequence so future balls remain live', async () => {
+    await matchService.persistAndPublish();
     const receivedSeqs: number[] = [];
-    socket.on('ball', (msg: BallBroadcastMessage) => receivedSeqs.push(msg.seq));
+    track(await connectClient(baseUrl, 'demo', 999, (message) => receivedSeqs.push(message.seq)));
 
-    await new Promise((r) => setTimeout(r, 30));
-
-    const makeMsg = (seq: number): BallBroadcastMessage => ({
-      type: 'ball',
-      seq,
-      matchId: 'demo',
-      data: {
-        id: `b-${seq}`,
-        matchId: 'demo',
-        seq,
-        cycleNumber: 1,
-        innings: 1,
-        overNumber: 1,
-        ballNumber: seq,
-        overDisplay: `0.${seq}`,
-        batter: 'Rohit Sharma',
-        bowler: 'Mitchell Starc',
-        runs: 1,
-        batsmanRuns: 1,
-        extras: 0,
-        extraType: null,
-        isLegal: true,
-        isWicket: false,
-        wicketType: null,
-        createdAt: new Date().toISOString(),
-        emittedAt: new Date().toISOString(),
-      },
-    });
-
-    hub.publishBallMessage(makeMsg(1));
-    hub.publishBallMessage(makeMsg(3)); // out of order
-    hub.publishBallMessage(makeMsg(4)); // out of order
-    hub.publishBallMessage(makeMsg(2)); // fills gap -> drains 2, 3, 4 in order
-    hub.publishBallMessage(makeMsg(2)); // duplicate -> ignored
-
-    await waitForSeq(receivedSeqs, 4);
-    expect(receivedSeqs).toEqual([1, 2, 3, 4]);
+    await matchService.persistAndPublish();
+    await waitForCount(receivedSeqs, 1);
+    expect(receivedSeqs).toEqual([2]);
   });
 
-  it('handles 50 simultaneous clients with under-1s latency, zero gaps, zero duplicates, and reconnect replay', async () => {
-    const CLIENT_COUNT = 50;
-    const receivedByClient: number[][] = Array.from({ length: CLIENT_COUNT }, () => []);
-    const latenciesMs: number[] = [];
-    const clients: ClientSocket[] = [];
+  it('fetches missing persisted balls from the database before delivering a later sequence', async () => {
+    const receivedSeqs: number[] = [];
+    track(await connectClient(baseUrl, 'demo', 0, (message) => receivedSeqs.push(message.seq)));
 
-    for (let i = 0; i < CLIENT_COUNT; i += 1) {
-      const idx = i;
-      const s = track(
-        await connectClient(baseUrl, 'demo', 0, (msg) => {
-          const latency = Date.now() - Date.parse(msg.data.emittedAt);
-          latenciesMs.push(latency);
-          receivedByClient[idx].push(msg.seq);
-        })
-      );
-      clients.push(s);
+    const first = await matchService.persistOnly();
+    const second = await matchService.persistOnly();
+    const third = await matchService.persistOnly();
+    await matchService.publish(third);
+    await waitForCount(receivedSeqs, 3);
+
+    expect(receivedSeqs).toEqual([1, 2, 3]);
+    await matchService.publish(first);
+    await matchService.publish(second);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(receivedSeqs).toEqual([1, 2, 3]);
+  });
+
+  it('does not send a later event when its sequence gap is not yet present in the database', async () => {
+    const receivedSeqs: number[] = [];
+    track(await connectClient(baseUrl, 'demo', 0, (message) => receivedSeqs.push(message.seq)));
+
+    matchRepo.setLastSeq('demo', 1);
+    const second = await matchService.persistOnly();
+    await matchService.publish(second);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(receivedSeqs).toEqual([]);
+
+    const firstBall: BallRecord = { ...second.ball, id: 'late-ball-1', seq: 1 };
+    matchRepo.seedBall(firstBall);
+    await matchService.publish({ ...second, ball: firstBall });
+    await waitForCount(receivedSeqs, 2);
+    expect(receivedSeqs).toEqual([1, 2]);
+  });
+
+  it('does not skip a missing sequence during replay and resumes when the database row is available', async () => {
+    const first = await matchService.persistOnly();
+    await matchService.persistOnly();
+    const removedBall = matchRepo.removeBall('demo', first.ball.seq);
+    expect(removedBall).toBeDefined();
+
+    const receivedSeqs: number[] = [];
+    track(await connectClient(baseUrl, 'demo', 0, (message) => receivedSeqs.push(message.seq)));
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(receivedSeqs).toEqual([]);
+
+    matchRepo.seedBall(first.ball);
+    await waitForCount(receivedSeqs, 2);
+    expect(receivedSeqs).toEqual([1, 2]);
+  });
+
+  it('supports 50 raw WebSocket clients and exact reconnect replay', async () => {
+    const clientCount = 50;
+    const receivedByClient: number[][] = Array.from({ length: clientCount }, () => []);
+    const sockets: WebSocket[] = [];
+    const clients = await Promise.all(
+      Array.from({ length: clientCount }, async (_, index) => {
+        const socket = track(await connectClient(baseUrl, 'demo', 0, (message) => {
+          receivedByClient[index].push(message.seq);
+        }));
+        sockets[index] = socket;
+        return socket;
+      })
+    );
+
+    expect(hub.getViewerCount('demo')).toBe(clientCount);
+    for (let i = 0; i < 10; i += 1) await matchService.persistAndPublish();
+    await Promise.all(receivedByClient.map((sequences) => waitForCount(sequences, 10)));
+
+    const reconnectingIndices = Array.from({ length: 15 }, (_, index) => index * 3);
+    for (const index of reconnectingIndices) {
+      sockets[index].close();
+    }
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    for (let i = 0; i < 5; i += 1) await matchService.persistAndPublish();
+
+    for (const index of reconnectingIndices) {
+      const lastSeq = receivedByClient[index].at(-1) ?? 0;
+      sockets[index] = track(await connectClient(baseUrl, 'demo', lastSeq, (message) => {
+        receivedByClient[index].push(message.seq);
+      }));
     }
 
-    // Give replay transitions a tick to join live rooms
-    await new Promise((r) => setTimeout(r, 50));
-    expect(hub.getViewerCount('demo')).toBe(CLIENT_COUNT);
-
-    // Phase 1: Broadcast 10 live deliveries to all 50 clients
-    for (let i = 0; i < 10; i += 1) {
-      await matchService.recordSimulatedDelivery('demo', SINGLE_OUTCOME);
-    }
-
-    await Promise.all(receivedByClient.map((seqs) => waitForSeq(seqs, 10)));
-
-    // Phase 2: Disconnect 15 clients, emit balls 11..15, reconnect those 15 with since=10, emit 16..18
-    const reconnectingIndices = Array.from({ length: 15 }, (_, i) => i * 3);
-    for (const idx of reconnectingIndices) {
-      clients[idx].disconnect();
-      clients[idx].close();
-    }
-    await new Promise((r) => setTimeout(r, 30));
-
-    for (let i = 0; i < 5; i += 1) {
-      await matchService.recordSimulatedDelivery('demo', SINGLE_OUTCOME);
-    }
-
-    for (const idx of reconnectingIndices) {
-      const lastSeq = receivedByClient[idx][receivedByClient[idx].length - 1];
-      expect(lastSeq).toBe(10);
-      const reconnected = track(
-        await connectClient(baseUrl, 'demo', lastSeq, (msg) => {
-          receivedByClient[idx].push(msg.seq);
-        })
-      );
-      clients[idx] = reconnected;
-    }
-
-    await new Promise((r) => setTimeout(r, 50));
-
-    for (let i = 0; i < 3; i += 1) {
-      await matchService.recordSimulatedDelivery('demo', SINGLE_OUTCOME);
-    }
-
-    const expectedAll = Array.from({ length: 18 }, (_, i) => i + 1);
-    await Promise.all(receivedByClient.map((seqs) => waitForSeq(seqs, 18)));
-
-    for (let i = 0; i < CLIENT_COUNT; i += 1) {
-      expect(receivedByClient[i]).toEqual(expectedAll);
-    }
-
-    const maxLatency = Math.max(...latenciesMs);
-    expect(maxLatency).toBeLessThan(1000);
+    for (let i = 0; i < 3; i += 1) await matchService.persistAndPublish();
+    const expected = Array.from({ length: 18 }, (_, index) => index + 1);
+    await Promise.all(receivedByClient.map((sequences) => waitForCount(sequences, 18)));
+    expect(receivedByClient.every((sequences) => JSON.stringify(sequences) === JSON.stringify(expected))).toBe(true);
+    expect(clients).toHaveLength(clientCount);
   });
 });

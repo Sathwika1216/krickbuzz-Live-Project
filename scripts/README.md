@@ -9,7 +9,7 @@ npm run test:integration
 npm run test:load:local
 ```
 
-The integration test exercises the REST and Socket.IO contracts with isolated in-memory
+The integration test exercises the REST and native WebSocket contracts with isolated in-memory
 repositories. The local load test starts an in-process server and connects 50 clients; it
 checks delivery ordering, gaps, duplicates, latency, and reconnect replay.
 

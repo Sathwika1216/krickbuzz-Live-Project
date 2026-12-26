@@ -1,5 +1,5 @@
 /**
- * Krikbuzz Live — 50+ Client Socket.IO Load Test
+ * Krikbuzz Live — 50+ Client raw WebSocket Load Test
  *
  * Usage:
  *   cd backend
@@ -11,7 +11,7 @@
  *     npm run test:load:deployed
  */
 
-import { io, Socket } from '../backend/node_modules/socket.io-client';
+import WebSocket from '../backend/node_modules/ws';
 
 interface BallEvent {
   type: 'ball';
@@ -94,28 +94,39 @@ function openSocket(
   matchId: string,
   since: number,
   onBall: (msg: BallEvent) => void
-): Promise<Socket> {
+): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
-    const socket = io(url, {
-      path: '/ws',
-      query: { matchId, since: String(since) },
-      transports: ['websocket'],
-      reconnection: false,
-      timeout: 10_000,
+    const socketUrl = new URL('/ws', url);
+    if (socketUrl.protocol === 'https:') socketUrl.protocol = 'wss:';
+    else if (socketUrl.protocol === 'http:') socketUrl.protocol = 'ws:';
+    socketUrl.searchParams.set('matchId', matchId);
+    socketUrl.searchParams.set('since', String(since));
+
+    const socket = new WebSocket(socketUrl);
+    socket.on('message', (data, isBinary) => {
+      if (isBinary) throw new Error('Realtime server sent a binary frame instead of JSON text');
+      const parsed: unknown = JSON.parse(data.toString());
+      if (
+        !parsed ||
+        typeof parsed !== 'object' ||
+        !('type' in parsed) ||
+        parsed.type !== 'ball' ||
+        !('matchId' in parsed) ||
+        parsed.matchId !== matchId ||
+        !('seq' in parsed) ||
+        typeof parsed.seq !== 'number' ||
+        !('data' in parsed)
+      ) {
+        throw new Error('Realtime server sent an invalid ball event');
+      }
+      onBall(parsed as BallEvent);
     });
-    // Always register listener before connect resolves so replay frames are never missed.
-    socket.on('ball', onBall);
-    const onConnect = () => {
-      socket.off('connect_error', onError);
-      resolve(socket);
-    };
-    const onError = (err: Error) => {
-      socket.off('connect', onConnect);
-      socket.close();
-      reject(err);
-    };
-    socket.once('connect', onConnect);
-    socket.once('connect_error', onError);
+    socket.once('open', () => resolve(socket));
+    socket.once('unexpected-response', (_request, response) => {
+      response.resume();
+      reject(new Error(`WebSocket handshake failed with HTTP ${response.statusCode}`));
+    });
+    socket.once('error', reject);
   });
 }
 
@@ -165,7 +176,7 @@ export async function runLoadTest(config: LoadTestConfig): Promise<LoadTestRepor
 
   const received: number[][] = Array.from({ length: config.clients }, () => []);
   const latencies: number[] = [];
-  const sockets: Socket[] = [];
+  const sockets: WebSocket[] = [];
   const sequenceStart = await getLastSequence(config.url, config.matchId);
 
   const attachHandler = (idx: number) => (msg: BallEvent) => {
@@ -196,7 +207,7 @@ export async function runLoadTest(config: LoadTestConfig): Promise<LoadTestRepor
         `${connectFailures.length} of ${config.clients} clients failed to connect: ${firstConnectFailure.reason}`
       );
     }
-    const connectedCount = sockets.filter((s) => s.connected).length;
+    const connectedCount = sockets.filter((socket) => socket.readyState === WebSocket.OPEN).length;
 
     if (config.emitStepFn) {
       for (let i = 0; i < config.expectedLiveBalls; i += 1) {
@@ -221,7 +232,6 @@ export async function runLoadTest(config: LoadTestConfig): Promise<LoadTestRepor
       (idx) => !reconnectSet.has(idx)
     );
     for (const idx of reconnectIndices) {
-      sockets[idx].disconnect();
       sockets[idx].close();
     }
 
@@ -248,7 +258,7 @@ export async function runLoadTest(config: LoadTestConfig): Promise<LoadTestRepor
         const s = await openSocket(config.url, config.matchId, lastSeq, attachHandler(idx));
         sockets[idx] = s;
         sockets.push(s);
-        if (s.connected) reconnectedCount += 1;
+        if (s.readyState === WebSocket.OPEN) reconnectedCount += 1;
       })
     );
     const reconnectFailures = reconnectResults.filter((result) => result.status === 'rejected');
@@ -333,7 +343,6 @@ export async function runLoadTest(config: LoadTestConfig): Promise<LoadTestRepor
     };
   } finally {
     for (const s of sockets) {
-      s.disconnect();
       s.close();
     }
   }

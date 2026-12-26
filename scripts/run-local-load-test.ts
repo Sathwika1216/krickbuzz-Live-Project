@@ -1,5 +1,5 @@
 /**
- * Executes the 50-client Socket.IO load test against a locally booted
+ * Executes the 50-client raw-WebSocket load test against a locally booted
  * Express + RealtimeHub server using an in-memory transactional repository.
  *
  * Note: For deployed Render + Supabase verification, run scripts/load-test.ts

@@ -19,7 +19,7 @@ export default function ChatPage() {
               : 'AI moderated real-time chat'}
           </p>
         </div>
-        <LiveBadge state={connectionState} />
+        <LiveBadge state={connectionState} simulation />
       </div>
       <FanChatPanel
         matchId="demo"
