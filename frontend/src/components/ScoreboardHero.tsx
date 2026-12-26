@@ -17,6 +17,7 @@ interface ScoreboardHeroProps {
   lastUpdatedAt: string | null;
   isLoading: boolean;
   simulation?: boolean;
+  fromCache?: boolean;
 }
 
 export function ScoreboardHero({

@@ -38,6 +38,7 @@ export function MatchCentre({
     lastUpdatedAt,
     isLoading,
     error,
+    scoreboardFromCache,
     refreshLeaderboard,
     appendChatMessage,
   } = useMatchSocket(matchId);

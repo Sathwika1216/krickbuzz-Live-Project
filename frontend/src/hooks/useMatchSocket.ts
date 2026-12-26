@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, WS_BASE_URL } from '@/lib/api';
 import { createWebSocketUrl } from '@/lib/realtimeUrl';
+import { readCachedScorecard, writeCachedScorecard } from '@/lib/scorecardCache';
 import {
   BallData,
   ChatMessage,
