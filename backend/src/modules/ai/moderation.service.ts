@@ -12,6 +12,18 @@ const ABUSIVE_PATTERNS: RegExp[] = [
   /\b(nigger|faggot|retard(?:ed)?|chutiya|madarchod|behenchod|bhosdike|harami)\b/i,
 ];
 
+const FALLBACK_CHARACTER_MAP: Record<string, string> = {
+  '0': 'o',
+  '1': 'i',
+  '3': 'e',
+  '4': 'a',
+  '5': 's',
+  '7': 't',
+  '8': 'b',
+  '@': 'a',
+  '$': 's',
+};
+
 const MODERATION_SYSTEM_PROMPT = [
   'You are a strict chat moderator for a family-friendly live cricket fan chat.',
   'Classify whether the user message is safe to broadcast.',
@@ -22,8 +34,22 @@ const MODERATION_SYSTEM_PROMPT = [
 ].join(' ');
 
 function runFallbackModeration(text: string): ModerationDecision {
-  for (const pattern of ABUSIVE_PATTERNS) {
-    if (pattern.test(text)) {
+  const normalized = text
+    .normalize('NFKD')
+    .replace(/\p{M}/gu, '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .toLowerCase()
+    .replace(/[0134578@$]/g, (character) => FALLBACK_CHARACTER_MAP[character] ?? character)
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+  const collapsedLetters = normalized.replace(
+    /\b(?:[a-z0-9]\s+){2,}[a-z0-9]\b/g,
+    (letters) => letters.replace(/\s+/g, '')
+  );
+  const collapsedRepeats = normalized.replace(/([a-z0-9])\1+/g, '$1');
+
+  for (const candidate of [normalized, collapsedLetters, collapsedRepeats]) {
+    if (ABUSIVE_PATTERNS.some((pattern) => pattern.test(candidate))) {
       return {
         allowed: false,
         reason: 'Message contains abusive or inappropriate language',

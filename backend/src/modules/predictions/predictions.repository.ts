@@ -1,5 +1,6 @@
 import { PredictionBucket, Prisma, PrismaClient } from '@prisma/client';
 import { AppError } from '../../middleware/errorHandler';
+import type { MatchRecord } from '../matches/matches.types';
 import { EXACT_MATCH_POINTS, getBucketForRuns } from './predictions.scoring';
 import {
   BucketValue,
@@ -89,7 +90,14 @@ export class PrismaPredictionsRepository implements PredictionsRepository {
   async createLockedPrediction(params: CreatePredictionParams): Promise<PredictionRecord> {
     try {
       return await this.db.$transaction(async (tx) => {
-        const match = await tx.match.findUnique({ where: { id: params.matchId } });
+        const lockedMatches = await tx.$queryRaw<MatchRecord[]>`
+          SELECT "id", "name", "homeTeam", "awayTeam", "status", "currentInnings",
+                 "oversPerInnings", "lastSeq", "cycleNumber", "createdAt", "updatedAt"
+          FROM "Match"
+          WHERE "id" = ${params.matchId}
+          FOR UPDATE
+        `;
+        const match = lockedMatches[0];
         if (!match) {
           throw new AppError(404, `Match '${params.matchId}' not found`, 'MATCH_NOT_FOUND');
         }
@@ -102,32 +110,47 @@ export class PrismaPredictionsRepository implements PredictionsRepository {
           );
         }
 
-        if (params.innings < match.currentInnings) {
+        if (match.status === 'completed') {
           throw new AppError(
             409,
-            'Predictions are locked for completed innings',
+            'Predictions are locked for completed matches',
+            'MATCH_COMPLETED'
+          );
+        }
+
+        const nextInnings = match.status === 'innings_break'
+          ? match.currentInnings + 1
+          : match.currentInnings;
+        const ballsInNextInnings = await tx.ball.findMany({
+          where: {
+            matchId: params.matchId,
+            cycleNumber: match.cycleNumber,
+            innings: nextInnings,
+          },
+          select: { overNumber: true },
+        });
+        const nextOver = ballsInNextInnings.reduce(
+          (highest, ball) => Math.max(highest, ball.overNumber),
+          0
+        ) + 1;
+
+        if (
+          params.innings < nextInnings ||
+          (params.innings === nextInnings && params.overNumber < nextOver)
+        ) {
+          throw new AppError(
+            409,
+            'Predictions are locked because the over has already started',
             'OVER_LOCKED'
           );
         }
 
-        if (params.innings === match.currentInnings) {
-          const existingBall = await tx.ball.findFirst({
-            where: {
-              matchId: params.matchId,
-              cycleNumber: match.cycleNumber,
-              innings: params.innings,
-              overNumber: params.overNumber,
-            },
-            select: { id: true },
-          });
-
-          if (existingBall) {
-            throw new AppError(
-              409,
-              `Predictions for innings ${params.innings}, over ${params.overNumber} are locked because the over has already started`,
-              'OVER_LOCKED'
-            );
-          }
+        if (params.innings !== nextInnings || params.overNumber !== nextOver) {
+          throw new AppError(
+            409,
+            `Predictions are only open for innings ${nextInnings}, over ${nextOver}`,
+            'NOT_NEXT_OVER'
+          );
         }
 
         const created = await tx.prediction.create({

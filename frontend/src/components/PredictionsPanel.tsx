@@ -45,11 +45,23 @@ export function PredictionsPanel({
     void loadMyPredictions();
   }, [loadMyPredictions, scoreboard?.currentOver, scoreboard?.currentInnings]);
 
-  const targetInnings = scoreboard?.currentInnings ?? 1;
+  const startsNextInnings = scoreboard?.status === 'innings_break';
+  const targetInnings = scoreboard
+    ? startsNextInnings
+      ? scoreboard.currentInnings + 1
+      : scoreboard.currentInnings
+    : 1;
   const maxOvers = scoreboard?.oversPerInnings ?? 20;
-  // Next over that has not started yet
-  const targetOver = scoreboard ? Math.min(maxOvers, scoreboard.currentOver + 1) : 1;
-  const overOutOfRange = scoreboard ? scoreboard.currentOver >= maxOvers : false;
+  const lastStartedOver = scoreboard?.recentDeliveries.at(-1)?.overNumber ?? 0;
+  const targetOver = scoreboard
+    ? startsNextInnings
+      ? 1
+      : Math.min(maxOvers, lastStartedOver + 1)
+    : 1;
+  const overOutOfRange = scoreboard
+    ? scoreboard.status === 'completed' ||
+      (!startsNextInnings && lastStartedOver >= maxOvers)
+    : false;
 
   const existingForNextOver = history.find(
     (p) =>

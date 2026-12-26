@@ -58,6 +58,26 @@ class InMemoryMatchRepository implements MatchRepository {
     this.matches.set(match.id, { ...match });
     this.balls.set(match.id, []);
   }
+  setMatchState(matchId: string, updates: Partial<MatchRecord>) {
+    const match = this.matches.get(matchId);
+    if (match) this.matches.set(matchId, { ...match, ...updates });
+  }
+
+  async withMatchLock<T>(matchId: string, operation: () => Promise<T>): Promise<T> {
+    const previous = this.locks.get(matchId) ?? Promise.resolve();
+    let release!: () => void;
+    const nextLock = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.locks.set(matchId, previous.then(() => nextLock));
+    await previous;
+    try {
+      return await operation();
+    } finally {
+      release();
+    }
+  }
+
   async listMatches() {
     return Array.from(this.matches.values());
   }
@@ -86,14 +106,7 @@ class InMemoryMatchRepository implements MatchRepository {
       cycleStarted: boolean;
     }
   ): Promise<PersistedBallResult> {
-    const prev = this.locks.get(matchId) ?? Promise.resolve();
-    let release!: () => void;
-    this.locks.set(
-      matchId,
-      prev.then(() => new Promise<void>((r) => (release = r)))
-    );
-    await prev;
-    try {
+    return this.withMatchLock(matchId, async () => {
       const match = this.matches.get(matchId)!;
       const lockedMatch: MatchRecord = { ...match, lastSeq: match.lastSeq + 1, updatedAt: new Date() };
       const allBalls = this.balls.get(matchId) ?? [];
@@ -121,15 +134,14 @@ class InMemoryMatchRepository implements MatchRepository {
         inningsCompleted: decision.inningsCompleted,
         cycleStarted: decision.cycleStarted,
       };
-    } finally {
-      release();
-    }
+    });
   }
 }
 
 class InMemoryPredictionsRepository implements PredictionsRepository {
   private readonly predictions = new Map<string, PredictionRecord>();
   private txLock: Promise<void> = Promise.resolve();
+  public beforeCreate?: () => Promise<void>;
 
   constructor(
     private readonly matchRepo: InMemoryMatchRepository,
@@ -153,27 +165,33 @@ class InMemoryPredictionsRepository implements PredictionsRepository {
   }
 
   async createLockedPrediction(params: CreatePredictionParams): Promise<PredictionRecord> {
-    return this.withTx(async () => {
+    return this.withTx(() => this.matchRepo.withMatchLock(params.matchId, async () => {
       const match = this.matchRepo.matches.get(params.matchId);
       if (!match) throw new AppError(404, 'Match not found', 'MATCH_NOT_FOUND');
       if (params.overNumber > match.oversPerInnings) {
         throw new AppError(400, 'Invalid over number', 'INVALID_OVER');
       }
-      if (params.innings < match.currentInnings) {
-        throw new AppError(409, 'Innings already completed', 'OVER_LOCKED');
-      }
-      if (params.innings === match.currentInnings) {
-        const overStarted = (this.matchRepo.balls.get(params.matchId) ?? []).some(
-          (b) =>
-            b.cycleNumber === match.cycleNumber &&
-            b.innings === params.innings &&
-            b.overNumber === params.overNumber
-        );
-        if (overStarted) {
-          throw new AppError(409, 'Over has already started', 'OVER_LOCKED');
-        }
+      if (match.status === 'completed') {
+        throw new AppError(409, 'Match has already completed', 'MATCH_COMPLETED');
       }
 
+      const nextInnings = match.status === 'innings_break'
+        ? match.currentInnings + 1
+        : match.currentInnings;
+      const nextOver = (this.matchRepo.balls.get(params.matchId) ?? [])
+        .filter((ball) => ball.cycleNumber === match.cycleNumber && ball.innings === nextInnings)
+        .reduce((highest, ball) => Math.max(highest, ball.overNumber), 0) + 1;
+      if (
+        params.innings < nextInnings ||
+        (params.innings === nextInnings && params.overNumber < nextOver)
+      ) {
+        throw new AppError(409, 'Over has already started', 'OVER_LOCKED');
+      }
+      if (params.innings !== nextInnings || params.overNumber !== nextOver) {
+        throw new AppError(409, 'Prediction must be for the next over', 'NOT_NEXT_OVER');
+      }
+
+      await this.beforeCreate?.();
       const key = this.uniqueKey({
         userId: params.userId,
         matchId: params.matchId,
@@ -200,7 +218,7 @@ class InMemoryPredictionsRepository implements PredictionsRepository {
       };
       this.predictions.set(key, rec);
       return rec;
-    });
+    }));
   }
 
   async finalizeOverPredictions(
@@ -375,6 +393,87 @@ describe('Predictions and Leaderboard (M5)', () => {
 
     const statuses = responses.map((r) => r.status).sort();
     expect(statuses).toEqual([201, 409]);
+  });
+
+  it('accepts only the next over and opens over 1 of the innings break', async () => {
+    const signup = await request(app).post('/api/auth/signup').send({
+      email: 'next-over@example.com',
+      password: 'password123',
+      name: 'Next Over Fan',
+    });
+    const token = signup.body.token as string;
+
+    const futureOver = await request(app)
+      .post('/api/matches/demo/predictions')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ innings: 1, over: 2, bucket: '6-10' });
+    expect(futureOver.status).toBe(409);
+    expect(futureOver.body.code).toBe('NOT_NEXT_OVER');
+
+    matchRepo.setMatchState('demo', { status: 'innings_break' });
+    const nextInnings = await request(app)
+      .post('/api/matches/demo/predictions')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ innings: 2, over: 1, bucket: '0-5' });
+    expect(nextInnings.status).toBe(201);
+
+    const laterOver = await request(app)
+      .post('/api/matches/demo/predictions')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ innings: 2, over: 2, bucket: '11+' });
+    expect(laterOver.status).toBe(409);
+    expect(laterOver.body.code).toBe('NOT_NEXT_OVER');
+  });
+
+  it('serializes a prediction submission against the first ball insert', async () => {
+    const signup = await request(app).post('/api/auth/signup').send({
+      email: 'race@example.com',
+      password: 'password123',
+      name: 'Race Fan',
+    });
+    let releaseCreate!: () => void;
+    const createGate = new Promise<void>((resolve) => {
+      releaseCreate = resolve;
+    });
+    let signalEnteredCreate!: () => void;
+    const enteredCreate = new Promise<void>((resolve) => {
+      signalEnteredCreate = resolve;
+    });
+    predictionsRepo.beforeCreate = async () => {
+      signalEnteredCreate();
+      await createGate;
+    };
+
+    const submission = predictionsService.submitPrediction({
+      userId: signup.body.user.id as string,
+      matchId: 'demo',
+      innings: 1,
+      over: 1,
+      bucket: '6-10',
+    });
+    await enteredCreate;
+
+    let ballFinished = false;
+    const delivery = matchService.recordSimulatedDelivery('demo', {
+      runs: 1,
+      batsmanRuns: 1,
+      extras: 0,
+      extraType: null,
+      isLegal: true,
+      isWicket: false,
+      wicketType: null,
+    }).then((result) => {
+      ballFinished = true;
+      return result;
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(ballFinished).toBe(false);
+
+    releaseCreate();
+    const [prediction, ball] = await Promise.all([submission, delivery]);
+    expect(prediction.overNumber).toBe(1);
+    expect(ball.ball.seq).toBe(1);
   });
 
   it('locks predictions immediately once the over starts and rejects late submissions', async () => {

@@ -146,10 +146,20 @@ class MemPredictionsRepo implements PredictionsRepository {
   async createLockedPrediction(p: CreatePredictionParams): Promise<PredictionRecord> {
     const m = this.matchRepo.matches.get(p.matchId);
     if (!m) throw new AppError(404, 'Match not found', 'MATCH_NOT_FOUND');
-    const started = (this.matchRepo.balls.get(p.matchId) ?? []).some(
-      (b) => b.cycleNumber === m.cycleNumber && b.innings === p.innings && b.overNumber === p.overNumber
-    );
-    if (started) throw new AppError(409, 'Over locked', 'OVER_LOCKED');
+    if (m.status === 'completed') throw new AppError(409, 'Match completed', 'MATCH_COMPLETED');
+    const nextInnings = m.status === 'innings_break' ? m.currentInnings + 1 : m.currentInnings;
+    const nextOver = (this.matchRepo.balls.get(p.matchId) ?? [])
+      .filter((ball) => ball.cycleNumber === m.cycleNumber && ball.innings === nextInnings)
+      .reduce((highest, ball) => Math.max(highest, ball.overNumber), 0) + 1;
+    if (
+      p.innings < nextInnings ||
+      (p.innings === nextInnings && p.overNumber < nextOver)
+    ) {
+      throw new AppError(409, 'Over has already started', 'OVER_LOCKED');
+    }
+    if (p.innings !== nextInnings || p.overNumber !== nextOver) {
+      throw new AppError(409, 'Prediction must be for the next over', 'NOT_NEXT_OVER');
+    }
     const key = `${p.userId}:${p.matchId}:${m.cycleNumber}:${p.innings}:${p.overNumber}`;
     if (this.rows.has(key)) throw new AppError(409, 'Duplicate prediction', 'DUPLICATE_PREDICTION');
     const rec: PredictionRecord = {

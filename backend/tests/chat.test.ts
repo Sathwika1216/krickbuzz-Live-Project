@@ -259,6 +259,29 @@ describe('Fan Chat, Rate Limiting, and AI Moderation (M6)', () => {
     expect(mockFetch).toHaveBeenCalledTimes(1);
   });
 
+  it('blocks normalized punctuation, spacing, repetition, and zero-width moderation evasions', async () => {
+    const { app } = buildApp();
+    const { token } = await signupFan('evasion@ex.com', 'Fan');
+    const evasiveMessages = [
+      `${['f', 'u', 'c', 'k'].join('.')} off`,
+      ['i', 'd', 'i', 'o', 't'].join(' '),
+      ['f', 'u', 'u', 'u', 'u', 'c', 'k', 'i', 'n', 'g'].join(''),
+      ['i\u200B', 'd', 'i', 'o', 't'].join(''),
+    ];
+
+    for (const text of evasiveMessages) {
+      const response = await request(app)
+        .post('/api/matches/demo/chat')
+        .set('Authorization', `Bearer ${token}`)
+        .send({ text });
+      expect(response.status).toBe(422);
+      expect(response.body.code).toBe('MODERATION_REJECTED');
+    }
+
+    expect(chatRepo.messages).toHaveLength(0);
+    expect(broadcastLog).toHaveLength(0);
+  });
+
   it('handles AI provider failures safely using fallback moderation', async () => {
     const failingFetch = vi.fn().mockRejectedValue(new Error('Network down'));
     const aiClient = new AiClient({
