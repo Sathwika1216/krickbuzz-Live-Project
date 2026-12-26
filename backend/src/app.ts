@@ -36,6 +36,7 @@ export interface AppDependencies {
 
 export function createApp(deps: AppDependencies = {}): Express {
   const app = express();
+  app.set('trust proxy', 1);
 
   const aiClient = new AiClient();
   const authService = deps.authService ?? new AuthService(new PrismaAuthRepository(prisma));

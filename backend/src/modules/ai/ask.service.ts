@@ -4,6 +4,7 @@ import { BallRecord, MatchRecord } from '../matches/matches.types';
 import { computeMatchScoreboard } from '../scoring/scoring.engine';
 import { MatchScoreboard } from '../scoring/scoring.types';
 import { AiClient } from './ai.client';
+import { UserSlidingWindowLimiter } from '../chat/chat.rateLimiter';
 
 export interface AskMatchResult {
   answer: string;
@@ -30,6 +31,71 @@ const ASK_SYSTEM_PROMPT = [
   'NEVER invent player names, scores, overs, events, or historical trivia.',
   `If the supplied JSON does not contain the answer, respond exactly: "${UNAVAILABLE_ANSWER}"`,
 ].join(' ');
+
+const NUMBER_WORD_VALUES: Record<string, number> = {
+  zero: 0,
+  one: 1,
+  two: 2,
+  three: 3,
+  four: 4,
+  five: 5,
+  six: 6,
+  seven: 7,
+  eight: 8,
+  nine: 9,
+  ten: 10,
+  eleven: 11,
+  twelve: 12,
+  thirteen: 13,
+  fourteen: 14,
+  fifteen: 15,
+  sixteen: 16,
+  seventeen: 17,
+  eighteen: 18,
+  nineteen: 19,
+  twenty: 20,
+  thirty: 30,
+  forty: 40,
+  fifty: 50,
+  sixty: 60,
+  seventy: 70,
+  eighty: 80,
+  ninety: 90,
+};
+
+export class AskRateLimitError extends AppError {
+  constructor(public readonly retryAfterSeconds: number) {
+    super(429, 'Too many Ask the Match requests. Please try again later.', 'RATE_LIMITED');
+  }
+}
+
+function answerContainsUnverifiedNumbers(answer: string, context: unknown): boolean {
+  const factNumbers = new Set(
+    (JSON.stringify(context).match(/\d+(?:\.\d+)?/g) ?? []).map((value) => Number(value))
+  );
+  const answerNumbers = answer.match(/\b\d[\d,]*(?:\.\d+)?\b/g) ?? [];
+  const answerWords = answer.toLowerCase().match(/\b[a-z]+\b/g) ?? [];
+  return (
+    answerNumbers.some((value) => !factNumbers.has(Number(value.replace(/,/g, '')))) ||
+    answerWords.some(
+      (word) => word in NUMBER_WORD_VALUES && !factNumbers.has(NUMBER_WORD_VALUES[word])
+    )
+  );
+}
+
+function isMatchDataQuestion(question: string): boolean {
+  const normalized = question.toLowerCase();
+  if (
+    /\b(weather|forecast|history|historical|world cup|venue|pitch|toss|injury|will|predict|prediction|winning|winner)\b/.test(
+      normalized
+    )
+  ) {
+    return false;
+  }
+  return /\b(match|score|run|wicket|over|innings|ball|batter|batsman|bowler|team|boundary|six|four|delivery|target|extra|wide|bye|result|performance|summary|summar|recap|happen|situation|player)\b/.test(
+    normalized
+  );
+}
 
 function buildOverAggregates(balls: BallRecord[]): OverAggregate[] {
   const map = new Map<string, OverAggregate>();
@@ -166,6 +232,10 @@ function answerDeterministicQuestion(
     return `${scoreboard.battingTeam} have lost ${scoreboard.wickets} wicket${scoreboard.wickets === 1 ? '' : 's'} in innings ${scoreboard.currentInnings} (${scoreboard.totalRuns}/${scoreboard.wickets} in ${scoreboard.overs} overs).`;
   }
 
+  if (/\bwho won\b|\bmatch result\b/.test(q)) {
+    return scoreboard.result ?? 'No match result is available yet because the match is still in progress.';
+  }
+
   // Current run rate
   if (/current\s+run\s+rate|\bcrr\b|run\s+rate/.test(q)) {
     return `The current run rate is ${scoreboard.runRate.toFixed(2)} runs per over (${scoreboard.totalRuns}/${scoreboard.wickets} in ${scoreboard.overs} overs).`;
@@ -189,6 +259,12 @@ function answerDeterministicQuestion(
       return `Target was ${scoreboard.target}. ${scoreboard.result}.`;
     }
     return `Target is ${scoreboard.target}. ${scoreboard.awayTeam} need ${scoreboard.requiredRuns} more run${scoreboard.requiredRuns === 1 ? '' : 's'}.`;
+  }
+
+  if (/\btotal runs\b|how many runs have (?:been )?scored|runs scored/.test(q)) {
+    const matchRuns =
+      scoreboard.firstInnings.totalRuns + (scoreboard.secondInnings?.totalRuns ?? 0);
+    return `The match total is ${matchRuns} runs; ${scoreboard.battingTeam} have scored ${scoreboard.totalRuns} in the current innings.`;
   }
 
   return null;
@@ -226,12 +302,19 @@ function buildFactualContext(scoreboard: MatchScoreboard, match: MatchRecord, ba
 }
 
 export class AskMatchService {
+  private readonly limiter = new UserSlidingWindowLimiter(10, 60_000);
+
   constructor(
     private readonly matchService: MatchService,
     private readonly aiClient: AiClient
   ) {}
 
-  async ask(matchId: string, question: string): Promise<AskMatchResult> {
+  async ask(matchId: string, question: string, requesterKey = 'anonymous'): Promise<AskMatchResult> {
+    const rate = this.limiter.consume(requesterKey);
+    if (!rate.allowed) {
+      throw new AskRateLimitError(rate.retryAfterSeconds);
+    }
+
     const match = await this.matchService.getMatchById(matchId);
     if (!match) {
       throw new AppError(404, `Match '${matchId}' not found`, 'MATCH_NOT_FOUND');
@@ -247,6 +330,9 @@ export class AskMatchService {
     }
 
     // 2. For open-ended match questions, provide strictly grounded JSON context to the LLM.
+    if (!isMatchDataQuestion(question)) {
+      return { answer: UNAVAILABLE_ANSWER, source: 'unavailable' };
+    }
     if (!this.aiClient.isConfigured()) {
       return { answer: UNAVAILABLE_ANSWER, source: 'unavailable' };
     }
@@ -260,6 +346,13 @@ export class AskMatchService {
     });
 
     if (!aiAnswer) {
+      return { answer: UNAVAILABLE_ANSWER, source: 'unavailable' };
+    }
+
+    if (
+      aiAnswer.includes(UNAVAILABLE_ANSWER) ||
+      answerContainsUnverifiedNumbers(aiAnswer, context)
+    ) {
       return { answer: UNAVAILABLE_ANSWER, source: 'unavailable' };
     }
 

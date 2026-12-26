@@ -35,6 +35,11 @@ export interface CommentaryBroadcastPayload {
 
 export interface CommentaryRepository {
   findByBallId(ballId: string): Promise<CommentaryRecord | null>;
+  listBallsNeedingCommentary(
+    matchId: string,
+    afterSeq: number,
+    limit: number
+  ): Promise<CommentaryBallInput[]>;
   saveCommentary(input: {
     ballId: string;
     text: string;

@@ -88,6 +88,8 @@ class InMemoryCommentaryRepository implements CommentaryRepository {
   public readonly records = new Map<string, CommentaryRecord>();
   private readonly seqByBallId = new Map<string, number>();
 
+  constructor(private readonly matchRepo: InMemoryMatchRepository) {}
+
   registerSeq(ballId: string, seq: number) {
     this.seqByBallId.set(ballId, seq);
   }
@@ -96,9 +98,41 @@ class InMemoryCommentaryRepository implements CommentaryRepository {
     return this.records.get(ballId) ?? null;
   }
 
+  async listBallsNeedingCommentary(matchId: string, afterSeq: number, limit: number) {
+    return (this.matchRepo.balls.get(matchId) ?? [])
+      .filter((ball) => ball.seq > afterSeq)
+      .filter((ball) => {
+        const commentary = this.records.get(ball.id);
+        return !commentary || commentary.source === 'fallback';
+      })
+      .sort((a, b) => a.seq - b.seq)
+      .slice(0, limit)
+      .map((ball) => ({
+        id: ball.id,
+        matchId: ball.matchId,
+        seq: ball.seq,
+        overNumber: ball.overNumber,
+        ballNumber: ball.ballNumber,
+        runs: ball.runs,
+        batsmanRuns: ball.batsmanRuns,
+        extras: ball.extras,
+        extraType: ball.extraType,
+        isLegal: ball.isLegal,
+        isWicket: ball.isWicket,
+        wicketType: ball.wicketType,
+      }));
+  }
+
   async saveCommentary(input: { ballId: string; text: string; source: 'ai' | 'fallback' }) {
     const existing = this.records.get(input.ballId);
-    if (existing) return existing;
+    if (existing) {
+      if (existing.source === 'fallback' && input.source === 'ai') {
+        const upgraded = { ...existing, text: input.text, source: input.source };
+        this.records.set(input.ballId, upgraded);
+        return upgraded;
+      }
+      return existing;
+    }
     const rec: CommentaryRecord = {
       id: crypto.randomUUID(),
       ballId: input.ballId,
@@ -139,7 +173,7 @@ describe('AI Commentary and Ask the Match (M7)', () => {
       updatedAt: new Date(),
     });
     matchService = new MatchService(matchRepo);
-    commentaryRepo = new InMemoryCommentaryRepository();
+    commentaryRepo = new InMemoryCommentaryRepository(matchRepo);
   });
 
   it('generates AI commentary strictly from ball data, deduplicates per ballId, and never blocks live feed', async () => {
@@ -230,6 +264,7 @@ describe('AI Commentary and Ask the Match (M7)', () => {
       provider: 'groq',
       groqApiKey: 'test-key',
       fetchFn: failingFetch as unknown as typeof fetch,
+      sleepFn: async () => undefined,
     });
     const commentaryService = new CommentaryService(commentaryRepo, matchService, aiClient);
 
@@ -248,6 +283,51 @@ describe('AI Commentary and Ask the Match (M7)', () => {
     expect(result!.source).toBe('fallback');
     expect(result!.text).toMatch(/wicket/i);
     expect(result!.text).toMatch(/bowled/i);
+  });
+
+  it('retries provider rate limits using Retry-After and upgrades fallback during backfill', async () => {
+    let providerAvailable = false;
+    const mockFetch = vi.fn().mockImplementation(async () => {
+      if (!providerAvailable) {
+        return {
+          ok: false,
+          status: 429,
+          headers: new Headers({ 'retry-after': '2' }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          candidates: [{ content: { parts: [{ text: 'A clean single keeps the innings moving.' }] } }],
+        }),
+      };
+    });
+    const sleepFn = vi.fn().mockResolvedValue(undefined);
+    const aiClient = new AiClient({
+      provider: 'gemini',
+      geminiApiKey: 'test-key',
+      fetchFn: mockFetch as unknown as typeof fetch,
+      sleepFn,
+    });
+    const commentaryService = new CommentaryService(commentaryRepo, matchService, aiClient);
+    const persisted = await matchService.recordSimulatedDelivery('demo', {
+      runs: 1,
+      batsmanRuns: 1,
+      extras: 0,
+      extraType: null,
+      isLegal: true,
+      isWicket: false,
+      wicketType: null,
+    });
+
+    const initial = await commentaryService.generateForBall(persisted.ball);
+    expect(initial?.source).toBe('fallback');
+    expect(sleepFn).toHaveBeenCalledWith(2_000);
+
+    providerAvailable = true;
+    expect(await commentaryService.backfillRecentCommentary()).toBe(1);
+    expect((await commentaryRepo.findByBallId(persisted.ball.id))?.source).toBe('ai');
+    expect((await commentaryRepo.findByBallId(persisted.ball.id))?.text).toContain('clean single');
   });
 
   it('answers deterministic match stats directly from stored data without calling the LLM', async () => {
@@ -287,10 +367,22 @@ describe('AI Commentary and Ask the Match (M7)', () => {
       .send({ question: 'How many wickets have fallen?' });
     expect(wickets.body.answer).toContain('1 wicket');
 
+    const totalRuns = await request(app)
+      .post('/api/matches/demo/ask')
+      .send({ question: 'How many total runs have been scored?' });
+    expect(totalRuns.body.source).toBe('sql');
+    expect(totalRuns.body.answer).toContain('17 runs');
+
     const crr = await request(app)
       .post('/api/matches/demo/ask')
       .send({ question: 'What is the current run rate?' });
     expect(crr.body.answer).toContain('17.00');
+
+    const winner = await request(app)
+      .post('/api/matches/demo/ask')
+      .send({ question: 'Who won the match?' });
+    expect(winner.body.source).toBe('sql');
+    expect(winner.body.answer).toMatch(/still in progress/i);
 
     const prevOver = await request(app)
       .post('/api/matches/demo/ask')
@@ -331,8 +423,8 @@ describe('AI Commentary and Ask the Match (M7)', () => {
       .post('/api/matches/demo/ask')
       .send({ question: 'Who won the 2011 World Cup?' });
     expect(unanswerable.status).toBe(200);
-    expect(unanswerable.body.source).toBe('unavailable');
-    expect(unanswerable.body.answer).toMatch(/unavailable/i);
+    expect(unanswerable.body.source).toBe('sql');
+    expect(unanswerable.body.answer).toMatch(/still in progress/i);
 
     const groundedFetch = vi.fn().mockResolvedValue({
       ok: true,
@@ -360,8 +452,61 @@ describe('AI Commentary and Ask the Match (M7)', () => {
       .post('/api/matches/demo/ask')
       .send({ question: 'What is the pitch weather forecast?' });
     expect(aiResp.status).toBe(200);
-    expect(aiResp.body.source).toBe('ai');
+    expect(aiResp.body.source).toBe('unavailable');
     expect(aiResp.body.answer).toMatch(/unavailable/i);
-    expect(groundedFetch).toHaveBeenCalledTimes(1);
+    expect(groundedFetch).not.toHaveBeenCalled();
+
+    const hallucinatingFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        candidates: [
+          {
+            content: {
+              parts: [{ text: 'India have scored 99 runs in this match.' }],
+            },
+          },
+        ],
+      }),
+    });
+    const guardedApp = createApp({
+      matchService,
+      askMatchService: new AskMatchService(
+        matchService,
+        new AiClient({
+          provider: 'gemini',
+          geminiApiKey: 'test-key',
+          fetchFn: hallucinatingFetch as unknown as typeof fetch,
+        })
+      ),
+      commentaryService,
+    });
+    const hallucination = await request(guardedApp)
+      .post('/api/matches/demo/ask')
+      .send({ question: 'Tell me about the match.' });
+    expect(hallucination.body.source).toBe('unavailable');
+    expect(hallucination.body.answer).toMatch(/unavailable/i);
+  });
+
+  it('rate-limits Ask the Match requests per client IP', async () => {
+    const aiClient = new AiClient({ geminiApiKey: '' });
+    const app = createApp({
+      matchService,
+      askMatchService: new AskMatchService(matchService, aiClient),
+      commentaryService: new CommentaryService(commentaryRepo, matchService, aiClient),
+    });
+
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      const response = await request(app)
+        .post('/api/matches/demo/ask')
+        .send({ question: 'What is the current score?' });
+      expect(response.status).toBe(200);
+    }
+
+    const limited = await request(app)
+      .post('/api/matches/demo/ask')
+      .send({ question: 'What is the current score?' });
+    expect(limited.status).toBe(429);
+    expect(limited.body.code).toBe('RATE_LIMITED');
+    expect(Number(limited.headers['retry-after'])).toBeGreaterThan(0);
   });
 });

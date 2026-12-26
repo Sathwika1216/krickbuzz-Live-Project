@@ -267,7 +267,19 @@ class MemCommentaryRepo implements CommentaryRepository {
   async findByBallId(ballId: string) {
     return this.rows.get(ballId) ?? null;
   }
+  async listBallsNeedingCommentary() {
+    return [];
+  }
   async saveCommentary(input: { ballId: string; text: string; source: 'ai' | 'fallback' }) {
+    const existing = this.rows.get(input.ballId);
+    if (existing && !(existing.source === 'fallback' && input.source === 'ai')) {
+      return existing;
+    }
+    if (existing) {
+      const upgraded = { ...existing, text: input.text, source: input.source };
+      this.rows.set(input.ballId, upgraded);
+      return upgraded;
+    }
     const rec: CommentaryRecord = { id: crypto.randomUUID(), ...input, createdAt: new Date() };
     this.rows.set(input.ballId, rec);
     return rec;

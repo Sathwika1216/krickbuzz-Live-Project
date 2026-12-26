@@ -58,6 +58,8 @@ function sanitizeCommentaryLine(raw: string): string | null {
 export class CommentaryService {
   private readonly inFlight = new Set<string>();
   private readonly listeners = new Set<CommentaryPublishedListener>();
+  private readonly retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly retryAttempts = new Map<string, number>();
 
   constructor(
     private readonly repository: CommentaryRepository,
@@ -76,7 +78,10 @@ export class CommentaryService {
    * Generates, persists, and emits one short commentary line for a single delivery.
    * Deduplicated by ballId and guaranteed never to throw upstream.
    */
-  async generateForBall(ball: CommentaryBallInput): Promise<CommentaryBroadcastPayload | null> {
+  async generateForBall(
+    ball: CommentaryBallInput,
+    options: { retryFallback?: boolean } = {}
+  ): Promise<CommentaryBroadcastPayload | null> {
     if (this.inFlight.has(ball.id)) {
       return null;
     }
@@ -84,7 +89,7 @@ export class CommentaryService {
     this.inFlight.add(ball.id);
     try {
       const existing = await this.repository.findByBallId(ball.id);
-      if (existing) {
+      if (existing && (existing.source === 'ai' || !options.retryFallback)) {
         return {
           id: existing.id,
           matchId: ball.matchId,
@@ -124,6 +129,25 @@ export class CommentaryService {
       }
 
       if (!text) {
+        logger.warn('AI commentary fallback used', {
+          matchId: ball.matchId,
+          ballId: ball.id,
+          seq: ball.seq,
+          provider: this.aiClient.getProvider(),
+          providerConfigured: this.aiClient.isConfigured(),
+        });
+        if (existing) {
+          this.scheduleAiRetry(ball);
+          return {
+            id: existing.id,
+            matchId: ball.matchId,
+            ballId: existing.ballId,
+            seq: ball.seq,
+            text: existing.text,
+            source: existing.source,
+            createdAt: existing.createdAt.toISOString(),
+          };
+        }
         text = buildFallbackCommentary(ball);
         source = 'fallback';
       }
@@ -148,6 +172,12 @@ export class CommentaryService {
         listener(ball.matchId, payload);
       }
 
+      if (source === 'fallback' && this.aiClient.isConfigured()) {
+        this.scheduleAiRetry(ball);
+      } else if (source === 'ai') {
+        this.clearAiRetry(ball.id);
+      }
+
       return payload;
     } catch (err) {
       logger.error('Failed to generate commentary for ball', {
@@ -160,6 +190,55 @@ export class CommentaryService {
     } finally {
       this.inFlight.delete(ball.id);
     }
+  }
+
+  async backfillRecentCommentary(limitPerMatch = 100): Promise<number> {
+    const matches = await this.matchService.listMatches();
+    let queued = 0;
+    for (const match of matches) {
+      let afterSeq = Math.max(0, match.lastSeq - limitPerMatch);
+      while (true) {
+        const balls = await this.repository.listBallsNeedingCommentary(
+          match.id,
+          afterSeq,
+          Math.min(25, limitPerMatch)
+        );
+        if (balls.length === 0) break;
+        for (const ball of balls) {
+          await this.generateForBall(ball, { retryFallback: true });
+          queued += 1;
+        }
+        afterSeq = balls[balls.length - 1].seq;
+        if (balls.length < Math.min(25, limitPerMatch)) break;
+      }
+    }
+    return queued;
+  }
+
+  private scheduleAiRetry(ball: CommentaryBallInput): void {
+    if (this.retryTimers.has(ball.id)) return;
+    const attempt = this.retryAttempts.get(ball.id) ?? 0;
+    const delaysMs = [5_000, 30_000, 120_000];
+    if (attempt >= delaysMs.length) {
+      this.retryAttempts.delete(ball.id);
+      return;
+    }
+    const timer = setTimeout(() => {
+      this.retryTimers.delete(ball.id);
+      this.retryAttempts.set(ball.id, attempt + 1);
+      void this.generateForBall(ball, { retryFallback: true }).then((result) => {
+        if (!result) this.scheduleAiRetry(ball);
+      });
+    }, delaysMs[attempt]);
+    timer.unref?.();
+    this.retryTimers.set(ball.id, timer);
+  }
+
+  private clearAiRetry(ballId: string): void {
+    const timer = this.retryTimers.get(ballId);
+    if (timer) clearTimeout(timer);
+    this.retryTimers.delete(ballId);
+    this.retryAttempts.delete(ballId);
   }
 
   async getMatchCommentary(matchId: string, limit = 50): Promise<CommentaryBroadcastPayload[]> {

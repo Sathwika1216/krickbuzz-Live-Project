@@ -106,6 +106,13 @@ server.listen(env.PORT, () => {
     env: env.NODE_ENV,
     wsPath: WS_PATH,
   });
+  void commentaryService.backfillRecentCommentary().then(
+    (count) => logger.info('Recent ball commentary backfill completed', { processed: count }),
+    (err) =>
+      logger.error('Recent ball commentary backfill failed', {
+        error: err instanceof Error ? err.message : String(err),
+      })
+  );
   void autoStartDemoSimulator();
 });
 

@@ -22,12 +22,16 @@ export class PrismaCommentaryRepository implements CommentaryRepository {
     source: 'ai' | 'fallback';
   }): Promise<CommentaryRecord> {
     try {
-      const row = await this.db.commentary.create({
-        data: {
+      const row = await this.db.commentary.upsert({
+        where: { ballId: input.ballId },
+        create: {
           ballId: input.ballId,
           text: input.text,
           source: input.source,
         },
+        update: input.source === 'ai'
+          ? { text: input.text, source: input.source }
+          : {},
       });
       return {
         id: row.id,
@@ -43,6 +47,36 @@ export class PrismaCommentaryRepository implements CommentaryRepository {
       }
       throw err;
     }
+  }
+
+  async listBallsNeedingCommentary(matchId: string, afterSeq: number, limit: number) {
+    const rows = await this.db.ball.findMany({
+      where: {
+        matchId,
+        seq: { gt: afterSeq },
+        OR: [
+          { commentary: { is: null } },
+          { commentary: { is: { source: 'fallback' } } },
+        ],
+      },
+      orderBy: { seq: 'asc' },
+      take: limit,
+    });
+
+    return rows.map((row) => ({
+      id: row.id,
+      matchId: row.matchId,
+      seq: row.seq,
+      overNumber: row.overNumber,
+      ballNumber: row.ballNumber,
+      runs: row.runs,
+      batsmanRuns: row.batsmanRuns,
+      extras: row.extras,
+      extraType: row.extraType,
+      isLegal: row.isLegal,
+      isWicket: row.isWicket,
+      wicketType: row.wicketType,
+    }));
   }
 
   async listByMatch(

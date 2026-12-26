@@ -20,6 +20,7 @@ export interface AiClientConfig {
   groqModel?: string;
   timeoutMs?: number;
   fetchFn?: typeof fetch;
+  sleepFn?: (delayMs: number) => Promise<void>;
 }
 
 export class AiClient {
@@ -30,6 +31,8 @@ export class AiClient {
   private readonly groqModel: string;
   private readonly timeoutMs: number;
   private readonly fetchFn: typeof fetch;
+  private readonly sleepFn: (delayMs: number) => Promise<void>;
+  private providerBlockedUntil = 0;
 
   constructor(config: AiClientConfig = {}) {
     this.provider = config.provider ?? env.AI_PROVIDER;
@@ -39,6 +42,7 @@ export class AiClient {
     this.groqModel = config.groqModel ?? env.GROQ_MODEL;
     this.timeoutMs = config.timeoutMs ?? env.AI_TIMEOUT_MS;
     this.fetchFn = config.fetchFn ?? fetch;
+    this.sleepFn = config.sleepFn ?? ((delayMs) => new Promise((resolve) => setTimeout(resolve, delayMs)));
   }
 
   public isConfigured(): boolean {
@@ -53,7 +57,7 @@ export class AiClient {
   }
 
   /**
-   * Calls the configured LLM provider (Gemini or Groq) with a strict timeout.
+   * Calls the configured LLM provider (Gemini or Groq) with a per-attempt timeout.
    * Returns trimmed text on success or null when unconfigured/failed.
    */
   public async generateText(options: AiGenerateOptions): Promise<string | null> {
@@ -61,29 +65,45 @@ export class AiClient {
       return null;
     }
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? this.timeoutMs);
-
     try {
       if (this.provider === 'groq') {
-        return await this.callGroq(options, controller.signal);
+        const response = await this.fetchWithRetry(
+          'groq',
+          'https://api.groq.com/openai/v1/chat/completions',
+          this.groqRequest(options),
+          options.timeoutMs
+        );
+        if (!response) return null;
+        const data = (await response.json()) as {
+          choices?: Array<{ message?: { content?: string } }>;
+        };
+        const text = data.choices?.[0]?.message?.content?.trim();
+        return text && text.length > 0 ? text : null;
       }
-      return await this.callGemini(options, controller.signal);
+
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.geminiModel)}:generateContent`;
+      const response = await this.fetchWithRetry(
+        'gemini',
+        url,
+        this.geminiRequest(options),
+        options.timeoutMs
+      );
+      if (!response) return null;
+      const data = (await response.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      const text = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+      return text && text.length > 0 ? text : null;
     } catch (err) {
       logger.warn('AI provider request failed', {
         provider: this.provider,
         error: err instanceof Error ? err.message : String(err),
       });
       return null;
-    } finally {
-      clearTimeout(timer);
     }
   }
 
-  private async callGemini(options: AiGenerateOptions, signal: AbortSignal): Promise<string | null> {
-    const apiKey = this.geminiApiKey!.trim();
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.geminiModel)}:generateContent`;
-
+  private geminiRequest(options: AiGenerateOptions): Omit<RequestInit, 'signal'> {
     const body: Record<string, unknown> = {
       contents: [{ role: 'user', parts: [{ text: options.userPrompt }] }],
       generationConfig: {
@@ -97,32 +117,17 @@ export class AiClient {
       body.systemInstruction = { parts: [{ text: options.systemPrompt }] };
     }
 
-    const response = await this.fetchFn(url, {
+    return {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-goog-api-key': apiKey,
+        'x-goog-api-key': this.geminiApiKey!.trim(),
       },
       body: JSON.stringify(body),
-      signal,
-    });
-
-    if (!response.ok) {
-      logger.warn('Gemini API returned non-OK status', { status: response.status });
-      return null;
-    }
-
-    const data = (await response.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
     };
-    const text = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-    return text && text.length > 0 ? text : null;
   }
 
-  private async callGroq(options: AiGenerateOptions, signal: AbortSignal): Promise<string | null> {
-    const apiKey = this.groqApiKey!.trim();
-    const url = 'https://api.groq.com/openai/v1/chat/completions';
-
+  private groqRequest(options: AiGenerateOptions): Omit<RequestInit, 'signal'> {
     const messages: Array<{ role: 'system' | 'user'; content: string }> = [];
     if (options.systemPrompt) {
       messages.push({ role: 'system', content: options.systemPrompt });
@@ -137,25 +142,82 @@ export class AiClient {
       ...(options.jsonMode ? { response_format: { type: 'json_object' } } : {}),
     };
 
-    const response = await this.fetchFn(url, {
+    return {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
+        Authorization: `Bearer ${this.groqApiKey!.trim()}`,
       },
       body: JSON.stringify(body),
-      signal,
-    });
+    };
+  }
 
-    if (!response.ok) {
-      logger.warn('Groq API returned non-OK status', { status: response.status });
-      return null;
+  private async fetchWithRetry(
+    provider: AiProvider,
+    url: string,
+    init: Omit<RequestInit, 'signal'>,
+    timeoutMs = this.timeoutMs
+  ): Promise<Response | null> {
+    const maxAttempts = 3;
+    const retryableStatuses = new Set([408, 429, 500, 502, 503, 504]);
+
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const cooldownMs = this.providerBlockedUntil - Date.now();
+      if (cooldownMs > 0) {
+        await this.sleepFn(cooldownMs);
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      let response: Response;
+      try {
+        response = await this.fetchFn(url, { ...init, signal: controller.signal });
+      } catch (err) {
+        const timedOut = controller.signal.aborted;
+        if (attempt === maxAttempts - 1 || timedOut) {
+          logger.warn('AI provider request failed', {
+            provider,
+            attempt: attempt + 1,
+            timedOut,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          return null;
+        }
+        clearTimeout(timer);
+        await this.sleepFn(250 * (attempt + 1));
+        continue;
+      } finally {
+        clearTimeout(timer);
+      }
+
+      if (response.ok) return response;
+
+      logger.warn('AI provider returned non-OK status', {
+        provider,
+        status: response.status,
+        attempt: attempt + 1,
+      });
+      if (!retryableStatuses.has(response.status) || attempt === maxAttempts - 1) {
+        return null;
+      }
+
+      const retryAfterMs = this.parseRetryAfter(response.headers.get('retry-after'));
+      const delayMs = retryAfterMs ?? 250 * (attempt + 1);
+      if (response.status === 429) {
+        this.providerBlockedUntil = Math.max(this.providerBlockedUntil, Date.now() + delayMs);
+      }
+      await this.sleepFn(delayMs);
     }
 
-    const data = (await response.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
-    };
-    const text = data.choices?.[0]?.message?.content?.trim();
-    return text && text.length > 0 ? text : null;
+    return null;
+  }
+
+  private parseRetryAfter(value: string | null): number | null {
+    if (!value) return null;
+    const seconds = Number(value);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return seconds * 1000;
+    }
+    const timestamp = Date.parse(value);
+    return Number.isFinite(timestamp) ? Math.max(0, timestamp - Date.now()) : null;
   }
 }
