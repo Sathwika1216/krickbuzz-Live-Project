@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, WS_BASE_URL } from '@/lib/api';
 import { createWebSocketUrl } from '@/lib/realtimeUrl';
-import { readCachedScorecard, writeCachedScorecard } from '@/lib/scorecardCache';
+import { readCachedScorecard, ScorecardStorage, writeCachedScorecard } from '@/lib/scorecardCache';
 import {
   BallData,
   ChatMessage,
@@ -98,8 +98,18 @@ function writeStoredSeq(matchId: string, seq: number): void {
   }
 }
 
+function getScorecardStorage(): ScorecardStorage | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
 export interface UseMatchSocketResult {
   scoreboard: MatchScoreboard | null;
+  scoreboardFromCache: boolean;
   balls: BallData[];
   commentaryBySeq: Record<number, CommentaryItem>;
   chatMessages: ChatMessage[];
@@ -116,6 +126,7 @@ export interface UseMatchSocketResult {
 
 export function useMatchSocket(matchId: string): UseMatchSocketResult {
   const [scoreboard, setScoreboard] = useState<MatchScoreboard | null>(null);
+  const [scoreboardFromCache, setScoreboardFromCache] = useState<boolean>(false);
   const [balls, setBalls] = useState<BallData[]>([]);
   const [commentaryBySeq, setCommentaryBySeq] = useState<Record<number, CommentaryItem>>({});
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
@@ -137,8 +148,10 @@ export function useMatchSocket(matchId: string): UseMatchSocketResult {
     try {
       const res = await api.getScoreboard(matchId);
       setScoreboard(res.scoreboard);
+      setScoreboardFromCache(false);
       setLastUpdatedAt(new Date().toISOString());
       setError(null);
+      writeCachedScorecard(matchId, res.scoreboard, getScorecardStorage());
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load scoreboard');
     }
@@ -174,11 +187,14 @@ export function useMatchSocket(matchId: string): UseMatchSocketResult {
     let reconnectAttempt = 0;
     let firstConnection = true;
     const storedSeq = readStoredSeq(matchId);
+    const cachedScoreboard = readCachedScorecard(matchId, getScorecardStorage());
 
     lastSeqRef.current = 0;
     pendingBallsRef.current.clear();
     recoveryInFlightRef.current = false;
     seenChatIdsRef.current = new Set();
+    setScoreboard(cachedScoreboard);
+    setScoreboardFromCache(Boolean(cachedScoreboard));
     setLastSeq(0);
     setIsLoading(true);
     setError(null);
@@ -258,7 +274,9 @@ export function useMatchSocket(matchId: string): UseMatchSocketResult {
 
       if (sbRes.status === 'fulfilled') {
         setScoreboard(sbRes.value.scoreboard);
+        setScoreboardFromCache(false);
         setLastUpdatedAt(new Date().toISOString());
+        writeCachedScorecard(matchId, sbRes.value.scoreboard, getScorecardStorage());
       } else {
         setError(sbRes.reason instanceof Error ? sbRes.reason.message : 'Failed to reach backend');
       }
@@ -409,6 +427,7 @@ export function useMatchSocket(matchId: string): UseMatchSocketResult {
 
   return {
     scoreboard,
+    scoreboardFromCache,
     balls,
     commentaryBySeq,
     chatMessages,
