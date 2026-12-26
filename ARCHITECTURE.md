@@ -105,3 +105,5 @@ npm run build
 
 The deployed load harness is destructive only to the extent that it requires new simulator
 deliveries; run it against production only with explicit approval and a disposable/test match.
+<img width="1536" height="1024" alt="image" src="https://github.com/user-attachments/assets/ee3dfbfb-1bc9-41f2-8c8e-67ecbf53b10c" />
+
