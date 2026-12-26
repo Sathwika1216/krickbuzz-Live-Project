@@ -203,15 +203,5 @@ coordination and a cross-instance message bus. The deployment configuration is
 prepared, but no cloud deployment or deployed load test is claimed until it is run against
 your service.
 
-## Current Status
 
-- [x] Milestone 1: Project setup, folder structure, Prisma schema, health endpoint
-- [x] Milestone 2: Authentication, JWT, and roles
-- [x] Milestone 3: Cricket scoring engine and persistent ball simulator
-- [x] Milestone 4: WebSocket broadcasting, sequence ordering, and reconnect replay
-- [x] Milestone 5: Predictions and leaderboard
-- [x] Milestone 6: Fan chat, rate limiting, and AI moderation
-- [x] Milestone 7: AI commentary and Ask the Match
-- [x] Milestone 8: Complete frontend and responsive UI
-- [x] Milestone 9: Integration testing and 50-client load testing (local pass; deployed verification pending)
-- [x] Milestone 10: Vercel, Render, and Supabase deployment (live endpoints and CORS verified)
+
