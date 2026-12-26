@@ -59,6 +59,7 @@ export function Navbar() {
                 <Link
                   key={item.href}
                   href={item.href}
+                  aria-current={isActive ? 'page' : undefined}
                   className={`focus-ring inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-sm font-medium transition-colors ${
                     isActive
                       ? 'bg-emerald-500/15 text-emerald-300'
@@ -76,6 +77,7 @@ export function Navbar() {
             {user ? (
               <Link
                 href="/profile"
+                aria-current={pathname === '/profile' ? 'page' : undefined}
                 className="focus-ring inline-flex items-center gap-2 rounded-full border border-slate-700/80 bg-slate-900/80 px-3 py-1.5 text-sm font-medium text-slate-100 transition hover:border-emerald-400/50 hover:text-emerald-300"
               >
                 <span className="flex h-6 w-6 items-center justify-center rounded-full bg-emerald-500/20 text-xs font-bold text-emerald-300">
@@ -118,6 +120,7 @@ export function Navbar() {
             <Link
               key={item.href}
               href={item.href}
+              aria-current={isActive ? 'page' : undefined}
               className={`focus-ring flex flex-col items-center gap-0.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors ${
                 isActive ? 'text-emerald-400' : 'text-slate-400 hover:text-slate-200'
               }`}
@@ -129,6 +132,11 @@ export function Navbar() {
         })}
         <Link
           href={user ? '/profile' : '/login'}
+          aria-current={
+            pathname === '/profile' || pathname === '/login' || pathname === '/signup'
+              ? 'page'
+              : undefined
+          }
           className={`focus-ring flex flex-col items-center gap-0.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors ${
             pathname === '/profile' || pathname === '/login' || pathname === '/signup'
               ? 'text-emerald-400'

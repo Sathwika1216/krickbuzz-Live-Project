@@ -11,9 +11,19 @@ function getPodiumStyle(rank: number): string {
   return 'border-slate-800/80 bg-slate-950/40 text-slate-300';
 }
 
-export function LeaderboardPanel({ entries }: { entries: LeaderboardEntry[] }) {
+export function LeaderboardPanel({
+  entries,
+  isLoading = false,
+}: {
+  entries: LeaderboardEntry[];
+  isLoading?: boolean;
+}) {
   return (
-    <section className="surface-card p-4 sm:p-5" aria-label="Prediction leaderboard">
+    <section
+      className="surface-card p-4 sm:p-5"
+      aria-label="Prediction leaderboard"
+      aria-busy={isLoading}
+    >
       <div className="mb-3 flex items-center justify-between">
         <div className="flex items-center gap-2">
           <Trophy className="h-4.5 w-4.5 text-amber-400" aria-hidden="true" />
@@ -24,7 +34,11 @@ export function LeaderboardPanel({ entries }: { entries: LeaderboardEntry[] }) {
         <span className="text-xs text-slate-400 tabular-nums">{entries.length} fans</span>
       </div>
 
-      {entries.length === 0 ? (
+      {isLoading ? (
+        <p role="status" aria-live="polite" className="py-8 text-center text-xs text-slate-400">
+          Loading leaderboard...
+        </p>
+      ) : entries.length === 0 ? (
         <div className="rounded-xl border border-dashed border-slate-800 py-8 text-center text-xs text-slate-500">
           Scores appear automatically once fans predict and an over finishes.
         </div>

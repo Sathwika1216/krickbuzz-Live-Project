@@ -91,7 +91,11 @@ export function FanChatPanel({
 
       <div
         className={`feed-scroll flex-1 space-y-2 overflow-y-auto rounded-xl border border-slate-800/80 bg-slate-950/50 p-3 ${maxHeightClass}`}
+        role="log"
+        aria-label="Live fan chat messages"
         aria-live="polite"
+        aria-relevant="additions"
+        tabIndex={0}
       >
         {messages.length === 0 ? (
           <p className="py-10 text-center text-xs text-slate-500">

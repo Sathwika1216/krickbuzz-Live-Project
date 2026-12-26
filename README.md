@@ -51,6 +51,56 @@ Key backend variables:
 | `AI_PROVIDER` | `gemini` or `groq` |
 | `GEMINI_API_KEY` / `GROQ_API_KEY` | AI provider API key (never exposed to frontend) |
 
+The checked-in templates are `.env.example`, `backend/.env.example`, and
+`frontend/.env.example`. They contain local placeholders only. The deploy seed creates the
+`demo` match and does not create login accounts. Automated auth tests use temporary
+in-memory fixtures.
+
+Local demo accounts, for a development database only:
+
+| Role | Email | Password |
+|---|---|---|
+| fan | `fan@krikbuzz.test` | `KrikbuzzFan123!` |
+| admin | `admin@krikbuzz.test` | `KrikbuzzAdmin123!` |
+
+Create them with `npm run db:seed-test-accounts` from `backend/` after migrations. That
+command refuses to run when `NODE_ENV=production` unless `ALLOW_TEST_ACCOUNTS=true` is set
+on a disposable database. Do not point it at production. These passwords are published
+assignment credentials, not secrets, and they are not created by `npm run db:seed` or by
+the Render start command. `db:create-admin` remains available for a separate admin whose
+password is supplied only through the environment.
+
+Walkthrough answers for missed-ball recovery, invented statistics, and the first limit at
+100,000 fans are in [`WALKTHROUGH.md`](./WALKTHROUGH.md).
+
+## Tests and operational evidence
+
+Run from `backend/`:
+
+```bash
+npm run typecheck
+npm test
+npm run build
+npm run test:load:local
+```
+
+Run from `frontend/`:
+
+```bash
+npm run typecheck
+npm test
+npm run build
+```
+
+The local raw-WebSocket load harness has been run with 50 clients and 15 reconnecting
+clients: the latest run had no missing, duplicate, or out-of-order deliveries and p95
+latency of 81 ms. This is local evidence, not a production load result. See
+[`scripts/README.md`](./scripts/README.md) for the deployed test and
+[`ARCHITECTURE.md`](./ARCHITECTURE.md) for trade-offs and scale limits.
+
+AI provider calls emit metadata-only records to backend stdout. See
+[`AI_USAGE.md`](./AI_USAGE.md) for the data sent, failure behavior, and exact log fields.
+
 ## Local Setup (Milestone 1)
 
 1. Start local PostgreSQL (optional if using Supabase):
@@ -164,4 +214,4 @@ your service.
 - [x] Milestone 7: AI commentary and Ask the Match
 - [x] Milestone 8: Complete frontend and responsive UI
 - [x] Milestone 9: Integration testing and 50-client load testing (local pass; deployed verification pending)
-- [ ] Milestone 10: Vercel, Render, and Supabase deployment configuration (cloud provisioning pending)
+- [x] Milestone 10: Vercel, Render, and Supabase deployment (live endpoints and CORS verified)

@@ -31,7 +31,11 @@ export function ScoreboardHero({
 }: ScoreboardHeroProps) {
   if (isLoading && !scoreboard) {
     return (
-      <section className="surface-card animate-pulse p-6">
+      <section
+        className="surface-card animate-pulse p-6"
+        aria-label="Loading live scoreboard"
+        aria-busy="true"
+      >
         <div className="h-5 w-40 rounded bg-slate-800" />
         <div className="mt-6 h-14 w-64 rounded bg-slate-800" />
         <div className="mt-4 h-4 w-full max-w-md rounded bg-slate-800" />
@@ -41,7 +45,7 @@ export function ScoreboardHero({
 
   if (!scoreboard) {
     return (
-      <section className="surface-card p-6 text-center">
+      <section className="surface-card p-6 text-center" role="status" aria-live="polite">
         <p className="text-sm font-medium text-slate-300">
           Waiting for live match data from the backend server...
         </p>

@@ -2,8 +2,10 @@ import { env } from '../../config/env';
 import { logger } from '../../config/logger';
 
 export type AiProvider = 'gemini' | 'groq';
+export type AiFeature = 'commentary' | 'ask' | 'moderation' | 'unspecified';
 
 export interface AiGenerateOptions {
+  feature?: AiFeature;
   systemPrompt?: string;
   userPrompt: string;
   maxTokens?: number;
@@ -61,45 +63,61 @@ export class AiClient {
    * Returns trimmed text on success or null when unconfigured/failed.
    */
   public async generateText(options: AiGenerateOptions): Promise<string | null> {
-    if (!this.isConfigured()) {
-      return null;
-    }
-
+    const startedAt = Date.now();
+    let outcome = 'provider_error';
+    let text: string | null = null;
     try {
+      if (!this.isConfigured()) {
+        outcome = 'unconfigured';
+        return null;
+      }
+
       if (this.provider === 'groq') {
         const response = await this.fetchWithRetry(
           'groq',
           'https://api.groq.com/openai/v1/chat/completions',
           this.groqRequest(options),
-          options.timeoutMs
+          options.timeoutMs,
+          options.feature
         );
         if (!response) return null;
         const data = (await response.json()) as {
           choices?: Array<{ message?: { content?: string } }>;
         };
-        const text = data.choices?.[0]?.message?.content?.trim();
-        return text && text.length > 0 ? text : null;
+        text = data.choices?.[0]?.message?.content?.trim() || null;
+      } else {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.geminiModel)}:generateContent`;
+        const response = await this.fetchWithRetry(
+          'gemini',
+          url,
+          this.geminiRequest(options),
+          options.timeoutMs,
+          options.feature
+        );
+        if (!response) return null;
+        const data = (await response.json()) as {
+          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        };
+        text = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || null;
       }
 
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.geminiModel)}:generateContent`;
-      const response = await this.fetchWithRetry(
-        'gemini',
-        url,
-        this.geminiRequest(options),
-        options.timeoutMs
-      );
-      if (!response) return null;
-      const data = (await response.json()) as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-      };
-      const text = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-      return text && text.length > 0 ? text : null;
+      outcome = text ? 'success' : 'empty_response';
+      return text;
     } catch (err) {
       logger.warn('AI provider request failed', {
         provider: this.provider,
+        feature: options.feature ?? 'unspecified',
         error: err instanceof Error ? err.message : String(err),
       });
       return null;
+    } finally {
+      logger.info('AI usage', {
+        provider: this.provider,
+        feature: options.feature ?? 'unspecified',
+        outcome,
+        durationMs: Date.now() - startedAt,
+        outputCharacters: text?.length ?? 0,
+      });
     }
   }
 
@@ -156,7 +174,8 @@ export class AiClient {
     provider: AiProvider,
     url: string,
     init: Omit<RequestInit, 'signal'>,
-    timeoutMs = this.timeoutMs
+    timeoutMs = this.timeoutMs,
+    feature: AiFeature = 'unspecified'
   ): Promise<Response | null> {
     const maxAttempts = 3;
     const retryableStatuses = new Set([408, 429, 500, 502, 503, 504]);
@@ -176,6 +195,7 @@ export class AiClient {
         if (attempt === maxAttempts - 1 || timedOut) {
           logger.warn('AI provider request failed', {
             provider,
+            feature,
             attempt: attempt + 1,
             timedOut,
             error: err instanceof Error ? err.message : String(err),
@@ -193,6 +213,7 @@ export class AiClient {
 
       logger.warn('AI provider returned non-OK status', {
         provider,
+        feature,
         status: response.status,
         attempt: attempt + 1,
       });

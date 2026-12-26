@@ -25,19 +25,27 @@ export function PredictionsPanel({
   const { user, token } = useAuth();
   const [selectedBucket, setSelectedBucket] = useState<PredictionBucket>('6-10');
   const [history, setHistory] = useState<PredictionItem[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const loadMyPredictions = useCallback(async () => {
     if (!token) {
       setHistory([]);
+      setHistoryError(null);
+      setHistoryLoading(false);
       return;
     }
+    setHistoryLoading(true);
+    setHistoryError(null);
     try {
       const res = await api.getMyPredictions(matchId, token);
       setHistory(res.predictions);
-    } catch {
-      // Non-fatal
+    } catch (err) {
+      setHistoryError(err instanceof ApiError ? err.message : 'Unable to load your predictions.');
+    } finally {
+      setHistoryLoading(false);
     }
   }, [matchId, token]);
 
@@ -149,16 +157,31 @@ export function PredictionsPanel({
       ) : (
         <>
           <div className="grid grid-cols-3 gap-2.5" role="radiogroup" aria-label="Run bucket">
-            {BUCKETS.map((b) => {
+            {BUCKETS.map((b, index) => {
               const chosen = (existingForNextOver?.bucket ?? selectedBucket) === b.value;
               return (
                 <button
                   key={b.value}
+                  id={`prediction-bucket-${b.value}`}
                   type="button"
                   role="radio"
                   aria-checked={chosen}
+                  tabIndex={chosen ? 0 : -1}
                   disabled={isLocked || submitting}
                   onClick={() => setSelectedBucket(b.value)}
+                  onKeyDown={(event) => {
+                    const delta =
+                      event.key === 'ArrowRight' || event.key === 'ArrowDown'
+                        ? 1
+                        : event.key === 'ArrowLeft' || event.key === 'ArrowUp'
+                          ? -1
+                          : 0;
+                    if (delta === 0) return;
+                    event.preventDefault();
+                    const next = (index + delta + BUCKETS.length) % BUCKETS.length;
+                    setSelectedBucket(BUCKETS[next].value);
+                    document.getElementById(`prediction-bucket-${BUCKETS[next].value}`)?.focus();
+                  }}
                   className={`focus-ring flex flex-col items-center rounded-xl border px-3 py-3 text-center transition ${
                     chosen
                       ? 'border-emerald-400 bg-emerald-500/20 text-white shadow-inner shadow-emerald-950/40'
@@ -189,7 +212,7 @@ export function PredictionsPanel({
 
           {feedback && (
             <div
-              role="status"
+              role={feedback.type === 'error' ? 'alert' : 'status'}
               className={`flex items-start gap-2 rounded-lg border px-3 py-2 text-xs ${
                 feedback.type === 'success'
                   ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
@@ -210,7 +233,16 @@ export function PredictionsPanel({
             <h4 className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
               Your Recent Predictions
             </h4>
-            {history.length === 0 ? (
+            {historyError && (
+              <p role="alert" className="mb-2 text-xs text-rose-300">
+                {historyError}
+              </p>
+            )}
+            {historyLoading ? (
+              <p role="status" aria-live="polite" className="text-xs text-slate-400">
+                Loading your predictions...
+              </p>
+            ) : history.length === 0 ? (
               <p className="text-xs text-slate-500">No predictions submitted yet.</p>
             ) : (
               <ul className="space-y-1.5">

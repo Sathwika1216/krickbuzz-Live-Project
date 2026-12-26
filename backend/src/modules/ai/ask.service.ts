@@ -339,6 +339,7 @@ export class AskMatchService {
 
     const context = buildFactualContext(scoreboard, match, cycleBalls);
     const aiAnswer = await this.aiClient.generateText({
+      feature: 'ask',
       systemPrompt: ASK_SYSTEM_PROMPT,
       userPrompt: `Match data JSON:\n${JSON.stringify(context)}\n\nQuestion: ${JSON.stringify(question)}`,
       maxTokens: 180,

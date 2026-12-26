@@ -31,10 +31,17 @@ export function BallFeed({
 
       <div
         className={`feed-scroll space-y-2.5 overflow-y-auto pr-1 ${maxHeightClass}`}
+        role="log"
+        aria-label="Recent deliveries"
         aria-live="polite"
+        aria-relevant="additions text"
+        tabIndex={0}
       >
         {balls.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-slate-800 py-10 text-center text-sm text-slate-500">
+          <div
+            role="status"
+            className="rounded-xl border border-dashed border-slate-800 py-10 text-center text-sm text-slate-500"
+          >
             Waiting for the next delivery...
           </div>
         ) : (

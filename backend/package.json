@@ -19,6 +19,7 @@
     "prisma:migrate": "prisma migrate dev",
     "prisma:deploy": "prisma migrate deploy",
     "db:seed": "tsx prisma/seed.ts",
+    "db:seed-test-accounts": "tsx prisma/seed-test-accounts.ts",
     "db:create-admin": "tsx prisma/create-admin.ts"
   },
   "dependencies": {

@@ -23,7 +23,11 @@ export default function ProfilePage() {
 
   if (isLoading) {
     return (
-      <div className="mx-auto max-w-2xl px-4 py-12 text-center text-sm text-slate-400">
+      <div
+        role="status"
+        aria-live="polite"
+        className="mx-auto max-w-2xl px-4 py-12 text-center text-sm text-slate-400"
+      >
         Loading profile...
       </div>
     );

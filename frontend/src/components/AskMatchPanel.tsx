@@ -108,7 +108,15 @@ export function AskMatchPanel({ matchId }: { matchId: string }) {
         </p>
       )}
 
-      <div className="feed-scroll max-h-[320px] space-y-2.5 overflow-y-auto pr-1" aria-live="polite">
+      <div
+        className="feed-scroll max-h-[320px] space-y-2.5 overflow-y-auto pr-1"
+        role="log"
+        aria-label="Ask the Match answers"
+        aria-live="polite"
+        aria-relevant="additions"
+        aria-busy={loading}
+        tabIndex={0}
+      >
         {loading && (
           <div className="animate-pulse rounded-xl border border-emerald-500/20 bg-emerald-500/5 p-3 text-xs text-emerald-300">
             Checking stored match data...

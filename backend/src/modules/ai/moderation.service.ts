@@ -98,6 +98,7 @@ export class ModerationService {
     }
 
     const raw = await this.aiClient.generateText({
+      feature: 'moderation',
       systemPrompt: MODERATION_SYSTEM_PROMPT,
       userPrompt: `Evaluate this chat message: ${JSON.stringify(text)}`,
       maxTokens: 80,

@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, WS_BASE_URL } from '@/lib/api';
+import { createWebSocketUrl } from '@/lib/realtimeUrl';
 import {
   BallData,
   ChatMessage,
@@ -94,17 +95,6 @@ function writeStoredSeq(matchId: string, seq: number): void {
   } catch {
     // The in-memory contiguous sequence remains authoritative for this session.
   }
-}
-
-function createWebSocketUrl(matchId: string, since: number): string {
-  const url = new URL(WS_BASE_URL);
-  if (url.protocol === 'https:') url.protocol = 'wss:';
-  else if (url.protocol === 'http:') url.protocol = 'ws:';
-  url.pathname = '/ws';
-  url.search = '';
-  url.searchParams.set('matchId', matchId);
-  url.searchParams.set('since', String(since));
-  return url.toString();
 }
 
 export interface UseMatchSocketResult {
@@ -347,7 +337,7 @@ export function useMatchSocket(matchId: string): UseMatchSocketResult {
       const since = firstConnection ? storedSeq : lastSeqRef.current;
       firstConnection = false;
       try {
-        const socket = new WebSocket(createWebSocketUrl(matchId, since));
+        const socket = new WebSocket(createWebSocketUrl(WS_BASE_URL, matchId, since));
         currentSocket = socket;
         setConnectionState(reconnectAttempt === 0 ? 'connecting' : 'reconnecting');
 

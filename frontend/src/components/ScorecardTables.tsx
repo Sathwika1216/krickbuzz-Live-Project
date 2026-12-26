@@ -19,7 +19,7 @@ export function ScorecardTables({ scoreboard }: { scoreboard: MatchScoreboard | 
           </span>
         </div>
 
-        <div className="overflow-x-auto">
+        <div className="overflow-x-auto" tabIndex={0} aria-label="Scrollable batting scorecard">
           <table className="w-full text-left text-xs sm:text-sm">
             <thead>
               <tr className="border-b border-slate-800 text-[11px] uppercase tracking-wider text-slate-400">
@@ -79,7 +79,7 @@ export function ScorecardTables({ scoreboard }: { scoreboard: MatchScoreboard | 
           </span>
         </div>
 
-        <div className="overflow-x-auto">
+        <div className="overflow-x-auto" tabIndex={0} aria-label="Scrollable bowling scorecard">
           <table className="w-full text-left text-xs sm:text-sm">
             <thead>
               <tr className="border-b border-slate-800 text-[11px] uppercase tracking-wider text-slate-400">

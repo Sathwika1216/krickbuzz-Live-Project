@@ -285,6 +285,42 @@ describe('AI Commentary and Ask the Match (M7)', () => {
     expect(result!.text).toMatch(/bowled/i);
   });
 
+  it('logs AI usage metadata without prompts or credentials', async () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const aiClient = new AiClient({
+      provider: 'gemini',
+      geminiApiKey: 'private-test-key',
+      fetchFn: vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          candidates: [{ content: { parts: [{ text: 'Grounded answer.' }] } }],
+        }),
+      }) as unknown as typeof fetch,
+    });
+
+    try {
+      await aiClient.generateText({
+        feature: 'ask',
+        userPrompt: 'private question that must not appear in logs',
+      });
+      const usageLog = logSpy.mock.calls
+        .map(([entry]) => String(entry))
+        .find((entry) => entry.includes('"message":"AI usage"'));
+      expect(usageLog).toBeDefined();
+      expect(JSON.parse(usageLog!)).toMatchObject({
+        message: 'AI usage',
+        provider: 'gemini',
+        feature: 'ask',
+        outcome: 'success',
+        outputCharacters: 16,
+      });
+      expect(usageLog).not.toContain('private question');
+      expect(usageLog).not.toContain('private-test-key');
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
   it('retries provider rate limits using Retry-After and upgrades fallback during backfill', async () => {
     let providerAvailable = false;
     const mockFetch = vi.fn().mockImplementation(async () => {

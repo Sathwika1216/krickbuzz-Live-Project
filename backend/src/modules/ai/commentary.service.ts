@@ -116,6 +116,7 @@ export class CommentaryService {
 
       if (this.aiClient.isConfigured()) {
         const aiText = await this.aiClient.generateText({
+          feature: 'commentary',
           systemPrompt: COMMENTARY_SYSTEM_PROMPT,
           userPrompt: `Ball data: ${JSON.stringify(ballData)}`,
           maxTokens: 50,
